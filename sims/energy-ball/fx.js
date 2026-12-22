@@ -1,6 +1,6 @@
 // Efekty: kule energii, promień, wybuchy, aura.
 import * as THREE from 'three';
-import { scene, camera, glowTex, randomDir, rand } from './core.js';
+import { scene, camera, glowTex, randomDir, rand, clamp } from './core.js';
 
 const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 const _q = new THREE.Quaternion();
@@ -305,6 +305,7 @@ const smokeTex = (() => {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 })();
 
+const _cam = new THREE.Vector3();
 export class Explosion {
   // color = kolor energii, hot = kolor jądra; ground = przy ziemi (fala kurzu); smoke = słup dymu
   constructor(pos, size, { light = true, ground = false, color = 0x3aa8ff, hot = 0xd8f4ff, spark = 0xbff0ff, sparks = true, smoke, fire = true, dome, flash = 1, ringGrow = 10, flatRing = true } = {}) {
@@ -437,6 +438,7 @@ export class Explosion {
       this.sMat.opacity = Math.max(0, 1 - t / 1.8);
       this.sparks.visible = t < 1.8;
     }
+    if (this.smoke.length) camera.getWorldPosition(_cam);
     for (const sm of this.smoke) {
       const u = sm.userData;
       const k = Math.min(1, t / u.life);
@@ -444,7 +446,9 @@ export class Explosion {
       u.vel.multiplyScalar(Math.pow(0.55, dt));
       sm.scale.setScalar(u.s0 + u.grow * Math.sqrt(k));
       sm.material.rotation += u.rot * dt;
-      sm.material.opacity = Math.min(1, t * 3) * 0.6 * (1 - k);
+      // kłąb tuż przed oczami robi się przezroczysty, żeby nie zasłaniał walki
+      const near = clamp((_v1.copy(sm.position).add(this.group.position).distanceTo(_cam) / sm.scale.x - 0.45) / 1.1, 0, 1);
+      sm.material.opacity = Math.min(1, t * 3) * 0.6 * (1 - k) * near;
       sm.material.color.setHex(t < 0.6 ? 0x9a7656 : 0x5e534c);
     }
     return t < this.life;

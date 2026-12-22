@@ -3,6 +3,8 @@
 // Planeta obraca się pod graczem (gracz zawsze „na górze”), dzięki temu cała mechanika z osią Y działa bez zmian.
 import * as THREE from 'three';
 import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import * as city from './city.js';
+import { initShatter, startShatter, updateShatter, fadeShatter, endShatter, shatterState, T_CRACK } from './shatter.js';
 import { scene, rand, clamp, smooth, glowTex } from './core.js';
 import { boom } from './fx.js';
 import { sfx } from './audio.js';
@@ -58,7 +60,7 @@ function craterSum(d) {
   }
   return s;
 }
-function radiusLocal(d) { return R0 + baseH(d) + craterSum(d); }
+function radiusLocal(d) { return Math.max(R0 * 0.35, R0 + baseH(d) + craterSum(d)); }
 // kierunek w układzie planety dla punktu w świecie
 function localDir(p, out) {
   out.subVectors(p, planet.position);
@@ -67,8 +69,31 @@ function localDir(p, out) {
 }
 
 // --- siatka planety ---
-let geo, dirs, base, radii, colors;
-const surfMat = new THREE.MeshLambertMaterial({ vertexColors: true, emissive: 0x000000 });
+let geo, dirs, base, radii, colors, colors0, mark;
+const surfMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+// fala w gruncie (uW: kierunek + promień czoła, uWA: wysokość) i żar świeżych kraterów (uH, uHk)
+const NW = 3, NH = 4;
+const surfU = {
+  uW: { value: Array.from({ length: NW }, () => new THREE.Vector4(0, 1, 0, 0)) }, uWA: { value: new Float32Array(NW) },
+  uH: { value: Array.from({ length: NH }, () => new THREE.Vector4(0, 1, 0, 1)) }, uHk: { value: new Float32Array(NH) },
+};
+surfMat.onBeforeCompile = (sh) => {
+  Object.assign(sh.uniforms, surfU);
+  sh.vertexShader = `uniform vec4 uW[${NW}]; uniform float uWA[${NW}]; varying vec3 vDir;\n` + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
+    vDir = normalize(position);
+    for (int i = 0; i < ${NW}; i++) if (uWA[i] > 0.0) {
+      float x = (acos(clamp(dot(vDir, uW[i].xyz), -1.0, 1.0)) * ${R0.toFixed(1)} - uW[i].w) / 5.0;
+      transformed += vDir * uWA[i] * exp(-x * x);
+    }`);
+  sh.fragmentShader = `uniform vec4 uH[${NH}]; uniform float uHk[${NH}]; varying vec3 vDir;\n` + sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+    for (int i = 0; i < ${NH}; i++) if (uHk[i] > 0.0) {
+      float a = acos(clamp(dot(normalize(vDir), uH[i].xyz), -1.0, 1.0)) * ${R0.toFixed(1)} / uH[i].w;
+      float g = smoothstep(0.75, 0.0, a + (vColor.g - 0.15) * 0.8) * uHk[i];
+      totalEmissiveRadiance += vec3(1.0, 0.25, 0.04) * g + vec3(0.7, 0.6, 0.3) * g * g * g;
+    }`);
+};
+const heats = Array.from({ length: NH }, () => 0);
+let heatI = 0;
 const surface = new THREE.Mesh(undefined, surfMat);
 planet.add(surface);
 const C_SAND = new THREE.Color(0xd9c48c), C_GRASS = new THREE.Color(0x5d9a3c), C_GRASS2 = new THREE.Color(0x3f7a30),
@@ -100,19 +125,57 @@ function buildSurface() {
   }
   g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   g.computeVertexNormals();
-  if (geo) geo.dispose();
   geo = g;
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), R0 * 1.4);
   surface.geometry = g;
+  colors0 = colors.slice();
+  mark = new Uint8Array(pos.count);
+}
+// nowa planeta: ten sam ląd bez kraterów
+function resetSurface() {
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) { const r = radii[i] = R0 + base[i]; pos.setXYZ(i, dirs[i * 3] * r, dirs[i * 3 + 1] * r, dirs[i * 3 + 2] * r); }
+  colors.set(colors0);
+  geo.computeVertexNormals();
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), R0 * 1.4);
+  pos.needsUpdate = geo.attributes.color.needsUpdate = true;
+}
+// normalne tylko dla ruszonych wierzchołków (całość trwałaby zbyt długo w goglach)
+function localNormals() {
+  const P = geo.attributes.position.array, N = geo.attributes.normal.array, I = geo.index.array;
+  for (let i = 0; i < mark.length; i++) if (mark[i]) N[i * 3] = N[i * 3 + 1] = N[i * 3 + 2] = 0;
+  for (let f = 0; f < I.length; f += 3) {
+    const a = I[f], b = I[f + 1], c = I[f + 2];
+    if (!(mark[a] | mark[b] | mark[c])) continue;
+    const A = a * 3, B = b * 3, C = c * 3;
+    const ux = P[B] - P[A], uy = P[B + 1] - P[A + 1], uz = P[B + 2] - P[A + 2], vx = P[C] - P[A], vy = P[C + 1] - P[A + 1], vz = P[C + 2] - P[A + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (mark[a]) { N[A] += nx; N[A + 1] += ny; N[A + 2] += nz; }
+    if (mark[b]) { N[B] += nx; N[B + 1] += ny; N[B + 2] += nz; }
+    if (mark[c]) { N[C] += nx; N[C + 1] += ny; N[C + 2] += nz; }
+  }
+  for (let i = 0; i < mark.length; i++) if (mark[i]) {
+    const k = i * 3, l = Math.hypot(N[k], N[k + 1], N[k + 2]) || 1;
+    N[k] /= l; N[k + 1] /= l; N[k + 2] /= l; mark[i] = 0;
+  }
+  geo.attributes.normal.needsUpdate = true;
 }
 
 const ocean = new THREE.Mesh(new THREE.SphereGeometry(SEA, 72, 48), new THREE.MeshPhongMaterial({ color: 0x2a6fb8, transparent: true, opacity: 0.86, shininess: 90, specular: 0x88aaff }));
 planet.add(ocean);
-const atmo = new THREE.Mesh(new THREE.SphereGeometry(R0 * 1.16, 64, 40), new THREE.ShaderMaterial({
-  uniforms: { uColor: { value: new THREE.Color(0x6fb4ff) } },
-  vertexShader: /* glsl */`varying vec3 vN; varying vec3 vV;
-    void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
-  fragmentShader: /* glsl */`uniform vec3 uColor; varying vec3 vN; varying vec3 vV;
-    void main() { float f = 1.0 - abs(dot(normalize(vN), normalize(vV))); gl_FragColor = vec4(uColor, pow(f, 2.5) * 0.7); }`,
+// atmosfera: świeci tym mocniej, im bliżej powierzchni przechodzi promień wzroku (liczone z geometrii,
+// więc wygląda dobrze także od środka)
+const atmo = new THREE.Mesh(new THREE.SphereGeometry(R0 * 1.75, 48, 32), new THREE.ShaderMaterial({
+  uniforms: { uColor: { value: new THREE.Color(0x4a90ff) }, uK: { value: 1 } },
+  vertexShader: /* glsl */`varying vec3 vP; varying vec3 vC;
+    void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); vP = mv.xyz; vC = (modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz; gl_Position = projectionMatrix * mv; }`,
+  fragmentShader: /* glsl */`uniform vec3 uColor; uniform float uK; varying vec3 vP; varying vec3 vC;
+    void main() {
+      vec3 d = normalize(vP);
+      float b = dot(d, vC) > 0.0 ? length(cross(d, vC)) : length(vC);
+      float g = exp(-max(0.0, b - ${R0.toFixed(1)}) / 13.0);
+      gl_FragColor = vec4(mix(uColor, vec3(0.75, 0.88, 1.0), g * g * 0.35), g * 0.75 * uK);
+    }`,
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.BackSide,
 }));
 planet.add(atmo);
@@ -134,8 +197,8 @@ planet.add(atmo);
   env.add(sun);
   const dl = new THREE.DirectionalLight(0xfff4e0, 2.6); dl.position.copy(sunDir).multiplyScalar(100);
   env.add(dl);
-  env.add(new THREE.HemisphereLight(0x8fb0ff, 0x101018, 0.55));
-  env.add(new THREE.AmbientLight(0x404660, 0.5));
+  env.add(new THREE.HemisphereLight(0xa8c4ff, 0x3a3630, 1.25));
+  env.add(new THREE.AmbientLight(0x6a6c78, 0.9));
 }
 
 // ---------------------------------------------------------------------------
@@ -148,18 +211,7 @@ function placeOn(d, yaw, sx, sy, sz, out, lift = 0) {
   _q.multiply(_qi);
   return out.compose(_v1.copy(d).multiplyScalar(r), _q, _s.set(sx, sy, sz));
 }
-const houseGeo = new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0);
-const roofGeo = new THREE.ConeGeometry(0.78, 0.55, 4).rotateY(Math.PI / 4).translate(0, 1.27, 0);
-const towerTex = (() => {
-  const c = document.createElement('canvas'); c.width = 64; c.height = 128;
-  const g = c.getContext('2d'); g.fillStyle = '#7d8794'; g.fillRect(0, 0, 64, 128);
-  for (let y = 6; y < 124; y += 12) for (let x = 6; x < 60; x += 14) { g.fillStyle = Math.random() < 0.6 ? '#ffe9a8' : '#2c3442'; g.fillRect(x, y, 8, 7); }
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
-})();
-const MAXB = 140, MAXT = 260, MAXP = 170;
-const houses = new THREE.InstancedMesh(houseGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }), MAXB);
-const roofs = new THREE.InstancedMesh(roofGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }), MAXB);
-const towers = new THREE.InstancedMesh(houseGeo, new THREE.MeshLambertMaterial({ map: towerTex, emissive: 0x2a2410, emissiveMap: towerTex }), 40);
+const MAXT = 260, MAXP = 170;
 const trunkGeo = new THREE.CylinderGeometry(0.18, 0.25, 1.4, 6).translate(0, 0.7, 0);
 const crownGeo = new THREE.ConeGeometry(1.3, 3.6, 7).translate(0, 3.0, 0);
 const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x6b4a2e }), MAXT);
@@ -169,10 +221,11 @@ const personGeo = mergeGeometries([
   new THREE.SphereGeometry(0.17, 10, 8).translate(0, 1.43, 0),
 ]);
 const people = new THREE.InstancedMesh(personGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }), MAXP);
-for (const m of [houses, roofs, towers, trunks, crowns, people]) { m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); planet.add(m); }
+for (const m of [trunks, crowns, people]) { m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); planet.add(m); }
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 
-const items = { houses: [], towers: [], trees: [], people: [] };
+const items = { trees: [], people: [] };
+const fallingTrees = [];
 const towns = [];
 function randLandDir(minH = 0.5, maxH = 5, near = null, spread = 0) {
   for (let i = 0; i < 200; i++) {
@@ -187,32 +240,30 @@ function populate() {
   for (const k in items) items[k].length = 0;
   towns.length = 0;
   for (let i = 0; i < 9; i++) { const d = randLandDir(0.8, 4); if (d) towns.push(d); }
-  let hi = 0, ti = 0;
-  const houseCols = [0xf2e6d0, 0xe8d2b0, 0xd9e4ee, 0xf0d8d8, 0xe6efd8], roofCols = [0xb2442e, 0x8a3a24, 0x4a5a7a, 0x6a4a3a];
-  for (const town of towns) {
-    const nH = 12 + Math.floor(Math.random() * 6);
-    for (let k = 0; k < nH && hi < MAXB; k++) {
-      const d = randLandDir(0.4, 6, town, 0.12);
-      if (!d) continue;
-      const w = rand(4, 7), h = rand(3.5, 6), dp = rand(4, 7), yaw = rand(0, 6.28);
-      items.houses.push({ d, yaw, w, h, dp, alive: true, i: hi });
-      houses.setColorAt(hi, new THREE.Color(houseCols[hi % houseCols.length]));
-      roofs.setColorAt(hi, new THREE.Color(roofCols[hi % roofCols.length]));
-      hi++;
-    }
-    const nT = 1 + Math.floor(Math.random() * 3);
-    for (let k = 0; k < nT && ti < 40; k++) {
-      const d = randLandDir(0.4, 6, town, 0.06);
-      if (!d) continue;
-      items.towers.push({ d, yaw: rand(0, 6.28), w: rand(6, 9), h: rand(14, 32), alive: true, i: ti });
-      ti++;
-    }
-  }
-  houses.count = hi; roofs.count = hi; towers.count = ti;
+  city.clearCity();
+  fallingTrees.length = 0;
+  towns.forEach((town, ti) => {
+    // pierwsze miasto ma w środku plac — tu startuje gracz
+    const place = (spread, w, add) => {
+      for (let tries = 0; tries < 14; tries++) {
+        const d = randLandDir(0.4, 7, town, spread);
+        if (!d || !city.freeSpot(d, w) || (ti === 0 && Math.acos(Math.min(1, d.dot(town))) * R0 < 24 + w * 0.5)) continue;
+        return add(d);
+      }
+      return null;
+    };
+    const grid = rand(0, 1.57);                                  // ulice w jednym kierunku
+    const yaw = () => grid + Math.floor(rand(0, 4)) * Math.PI / 2 + rand(-0.08, 0.08);
+    const nT = 3 + Math.floor(rand(0, 3));
+    for (let k = 0; k < nT; k++) place(ti ? 0.17 : 0.24, 14, (d) => city.addTower(d, yaw(), k < 2));
+    const nH = 10 + Math.floor(rand(0, 5));
+    for (let k = 0; k < nH; k++) place(0.26, 10, (d) => city.addHouse(d, yaw()));
+  });
+  city.finishCity();
   let tr = 0;
   for (let k = 0; k < MAXT; k++) {
     const d = randLandDir(0.6, 9);
-    if (!d || towns.some(t => t.dot(d) > 0.996)) continue;
+    if (!d || !city.freeSpot(d, 3) || towns[0].dot(d) > 0.9975) continue;
     const s = rand(0.8, 1.6);
     items.trees.push({ d, yaw: rand(0, 6.28), s, alive: true, i: tr });
     crowns.setColorAt(tr, new THREE.Color().setHSL(rand(0.27, 0.36), rand(0.4, 0.6), rand(0.22, 0.34)));
@@ -228,23 +279,38 @@ function populate() {
     people.setColorAt(k, new THREE.Color(clothes[k % clothes.length]));
   }
   people.count = MAXP;
-  for (const m of [houses, roofs, crowns, people]) if (m.instanceColor) m.instanceColor.needsUpdate = true;
+  for (const m of [crowns, people]) if (m.instanceColor) m.instanceColor.needsUpdate = true;
   refreshStatic();
-  stats.buildings0 = items.houses.length + items.towers.length;
+  stats.buildings = stats.buildings0 = city.buildings.length;
   stats.people0 = MAXP;
 }
+function setTree(t) {
+  placeOn(t.d, t.yaw, t.s, t.s, t.s, _m, -0.2);
+  if (t.th) { _m.decompose(_v1, _q, _s); _q.premultiply(_qi.setFromAxisAngle(t.ax, t.th)); _m.compose(_v1, _q, _s); }
+  trunks.setMatrixAt(t.i, _m); crowns.setMatrixAt(t.i, _m);
+}
 function refreshStatic() {
-  for (const b of items.houses) {
-    if (!b.alive) { houses.setMatrixAt(b.i, ZERO); roofs.setMatrixAt(b.i, ZERO); continue; }
-    placeOn(b.d, b.yaw, b.w, b.h, b.dp, _m, -0.4); houses.setMatrixAt(b.i, _m); roofs.setMatrixAt(b.i, placeOn(b.d, b.yaw, b.w, b.h, b.dp, _m, -0.4));
-  }
-  for (const b of items.towers) towers.setMatrixAt(b.i, b.alive ? placeOn(b.d, b.yaw, b.w, b.h, b.w, _m, -0.5) : ZERO);
   for (const t of items.trees) {
-    if (!t.alive) { trunks.setMatrixAt(t.i, ZERO); crowns.setMatrixAt(t.i, ZERO); continue; }
-    placeOn(t.d, t.yaw, t.s, t.s, t.s, _m, -0.2); trunks.setMatrixAt(t.i, _m); crowns.setMatrixAt(t.i, _m);
+    if (t.alive) setTree(t); else { trunks.setMatrixAt(t.i, ZERO); crowns.setMatrixAt(t.i, ZERO); }
   }
-  for (const m of [houses, roofs, towers, trunks, crowns]) m.instanceMatrix.needsUpdate = true;
-  stats.buildings = items.houses.filter(b => b.alive).length + items.towers.filter(b => b.alive).length;
+  trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
+}
+// drzewo kładzie się od podmuchu
+function fellTree(t, c, power) {
+  if (t.ax) return;
+  _v1.subVectors(t.d, c); _v1.addScaledVector(t.d, -_v1.dot(t.d)).normalize();
+  t.ax = new THREE.Vector3().crossVectors(t.d, _v1).normalize(); t.th = 0.001; t.om = 0.6 + power * 2.2;
+  fallingTrees.push(t);
+}
+function updateTrees(dt) {
+  if (!fallingTrees.length) return;
+  for (let i = fallingTrees.length - 1; i >= 0; i--) {
+    const t = fallingTrees[i];
+    t.om += 3 * Math.sin(t.th + 0.1) * dt; t.th = Math.min(1.45, t.th + t.om * dt);
+    if (t.alive) setTree(t);
+    if (t.th >= 1.45 || !t.alive) fallingTrees.splice(i, 1);
+  }
+  trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,44 +318,11 @@ function refreshStatic() {
 // ---------------------------------------------------------------------------
 export const debrisGeo = new THREE.DodecahedronGeometry(1, 0);
 export const debrisMat = new THREE.MeshLambertMaterial({ color: 0x8a6a4e, flatShading: true });
-const hotMat = new THREE.MeshLambertMaterial({ color: 0x5a2a18, emissive: 0xff6a20, flatShading: true });
-const debris = [];
-function addDebris(local, vel, s, hot = false, life = 8) {
-  const m = new THREE.Mesh(debrisGeo, hot ? hotMat : debrisMat);
-  m.scale.set(s, s * rand(0.6, 1.1), s);
-  m.position.copy(local);
-  planet.add(m);
-  debris.push({ m, vel, s, life, hot: hot ? 2.5 : 0, spin: rand(0, 6), resting: false });
-  while (debris.length > 240) { const d = debris.shift(); planet.remove(d.m); }
-}
-function updateDebris(dt) {
-  for (let i = debris.length - 1; i >= 0; i--) {
-    const d = debris[i];
-    d.life -= dt;
-    if (!d.resting) {
-      _v1.copy(d.m.position).normalize();
-      d.vel.addScaledVector(_v1, -9.8 * dt);
-      d.m.position.addScaledVector(d.vel, dt);
-      d.m.rotation.x += d.spin * dt; d.m.rotation.z += d.spin * 0.7 * dt;
-      if (alive) {
-        const r = radiusLocal(_v1.copy(d.m.position).normalize()) + d.s * 0.4;
-        if (d.m.position.length() < r) {
-          d.m.position.setLength(r);
-          const vn = d.vel.dot(_v1);
-          d.vel.addScaledVector(_v1, -vn * 1.25).multiplyScalar(0.4);
-          if (Math.abs(vn) < 2) d.resting = true;
-        }
-      }
-    }
-    if (d.hot > 0) { d.hot -= dt; if (d.hot <= 0) d.m.material = debrisMat; }
-    if (d.life < 1) d.m.scale.multiplyScalar(Math.pow(0.05, dt));
-    if (d.life <= 0) { planet.remove(d.m); debris.splice(i, 1); }
-  }
-}
+const addDebris = (local, vel, s, hot = false, life = 14) => { city.addRock(local, vel, s, hot, life); };
 export function spawnDebris(pos, R, normal) {
   const local = planet.worldToLocal(pos.clone());
   const up = local.clone().normalize();
-  const n = Math.min(45, Math.round(8 + R * 3));
+  const n = Math.min(48, Math.round(8 + R * 2.2));
   for (let i = 0; i < n; i++) {
     const v = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).addScaledVector(up, 1.6).normalize().multiplyScalar(rand(4, 12) * Math.sqrt(R / 3));
     addDebris(local.clone().addScaledVector(up, 0.5), v, rand(0.15, 0.6) * Math.min(4, 0.6 + R * 0.12), i % 3 === 0);
@@ -301,6 +334,7 @@ export function spawnDebris(pos, R, normal) {
 const lev = [];
 let auraCraterT = 0, auraR = 0;
 export function auraTick(head, dt, level, active) {
+  lastHead.copy(head);
   if (!alive) return;
   const g = heightAt(head.x, head.z);
   const near = active && head.y - g < 14 && g > -1e8;
@@ -353,10 +387,13 @@ export function auraTick(head, dt, level, active) {
 function crater(pointWorld, Rm, depthK = 0.5, scorch = true) {
   if (!alive) return;
   const c = localDir(pointWorld, new THREE.Vector3());
+  // najpierw podmuch (budynki dostają od wysokości wybuchu), potem dziura w ziemi
+  city.blastCity(c, Math.max(radiusLocal(c), _v1.subVectors(pointWorld, planet.position).length()), Rm * (scorch ? 1 : 0.8), !scorch);
+  if (scorch && Rm > 6) { surfU.uH.value[heatI].set(c.x, c.y, c.z, Rm); heats[heatI] = Math.min(1.3, 0.55 + Rm / 45); heatI = (heatI + 1) % NH; }
   const D = Rm * depthK;
   const ext = Math.min(Math.PI, Rm * 1.6 / R0);
   craters.push({ c, R: Rm, D, cosExt: Math.cos(ext) });
-  if (craters.length > 300) craters.splice(0, 1);
+  if (craters.length > 500) { let m = 0; for (let i = 1; i < craters.length; i++) if (craters[i].R * craters[i].D < craters[m].R * craters[m].D) m = i; craters.splice(m, 1); }
   const pos = geo.attributes.position, col = geo.attributes.color;
   const cosExt = Math.cos(ext);
   const cc = new THREE.Color();
@@ -370,6 +407,7 @@ function crater(pointWorld, Rm, depthK = 0.5, scorch = true) {
     delta += D * 0.4 * Math.exp(-Math.pow((k - 1) / 0.24, 2));
     radii[i] = Math.max(R0 * 0.35, radii[i] + delta);
     pos.setXYZ(i, dx * radii[i], dy * radii[i], dz * radii[i]);
+    mark[i] = 1;
     if (scorch && k < 1.15) {
       cc.setRGB(col.getX(i), col.getY(i), col.getZ(i)).lerp(k < 0.45 ? C_GLASS : C_SCORCH, (1 - k / 1.15) * 0.85);
       col.setXYZ(i, cc.r, cc.g, cc.b);
@@ -379,59 +417,86 @@ function crater(pointWorld, Rm, depthK = 0.5, scorch = true) {
     }
   }
   pos.needsUpdate = true; col.needsUpdate = true;
-  geo.computeVertexNormals();
-  geo.computeBoundingSphere();
-  destroyNear(c, Rm * 1.25, pointWorld);
+  localNormals();
+  city.groundChanged(c, Rm);
+  destroyNear(c, Rm * 1.15);
 }
-// zniszcz budynki, drzewa, ludzi w promieniu (kierunek c w układzie planety)
-function destroyNear(c, Rm, pointWorld) {
-  const cosA = Math.cos(Rm / R0);
-  const cosFlee = Math.cos((Rm + 45) / R0);
-  const cLocal = c.clone().multiplyScalar(R0);
-  let changed = false;
-  for (const list of [items.houses, items.towers, items.trees]) {
-    for (const b of list) {
-      if (!b.alive || b.d.dot(c) < cosA) continue;
-      b.alive = false; changed = true;
-      const p = b.d.clone().multiplyScalar(radiusLocal(b.d) + 2);
-      const n = list === items.trees ? 2 : 5;
-      for (let k = 0; k < n; k++) {
-        const v = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).addScaledVector(b.d, 1.5).normalize().multiplyScalar(rand(5, 14));
-        addDebris(p.clone(), v, rand(0.4, 1.2), Math.random() < 0.3);
-      }
-      if (list === items.towers) stats.destroyed++;
+// drzewa i ludzie w promieniu wybuchu (kierunek c w układzie planety)
+function throwPerson(pr, c) {
+  pr.state = 'fly'; pr.t = 0;
+  pr.pos.copy(pr.d).multiplyScalar(radiusLocal(pr.d) + 0.3);
+  _v1.subVectors(pr.d, c).normalize();
+  pr.vel.copy(_v1).multiplyScalar(rand(6, 14)).addScaledVector(pr.d, rand(8, 16));
+  pr.spin.set(rand(-8, 8), rand(-8, 8), rand(-8, 8));
+}
+function scare(pr, c) {
+  pr.panic = rand(5, 9);
+  // uciekaj od wybuchu (kierunek styczny do powierzchni)
+  _v1.subVectors(pr.d, c);
+  pr.h.copy(_v1).addScaledVector(pr.d, -_v1.dot(pr.d));
+  if (pr.h.lengthSq() < 1e-8) pr.h.set(1, 0, 0).addScaledVector(pr.d, -pr.d.x);
+  pr.h.normalize();
+}
+function destroyNear(c, Rm) {
+  const cosA = Math.cos(Rm / R0), cosFlee = Math.cos((Rm + 45) / R0);
+  for (const b of items.trees) {
+    if (!b.alive || b.d.dot(c) < cosA) continue;
+    b.alive = false;
+    const p = b.d.clone().multiplyScalar(radiusLocal(b.d) + 2);
+    for (let k = 0; k < 2; k++) {
+      const v = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).addScaledVector(b.d, 1.5).normalize().multiplyScalar(rand(5, 14));
+      city.addRubble(p, v, k ? new THREE.Vector3(1.6, 1.4, 1.6).multiplyScalar(b.s) : new THREE.Vector3(0.4, 3 * b.s, 0.4), k ? 0x2f5a26 : 0x5a3c24, { life: 25 });
     }
+  }
+  refreshStatic();
+  for (const pr of items.people) {
+    if (pr.state !== 'walk') continue;
+    const dot = pr.d.dot(c);
+    if (dot >= cosA) throwPerson(pr, c); else if (dot >= cosFlee) scare(pr, c);
+  }
+}
+// czoło fali uderzeniowej dotarło do pasa między c1 a c0 (cosinusy kątów); s = siła 0–1
+function onFront(w, c0, c1, s) {
+  for (const t of items.trees) {
+    if (!t.alive || t.ax) continue;
+    const dot = t.d.dot(w.c);
+    if (dot <= c0 && dot > c1 && s > 0.15) fellTree(t, w.c, s);
   }
   for (const pr of items.people) {
-    if (pr.state === 'dead' || pr.state === 'gone') continue;
-    const dot = pr.d.dot(c);
-    if (dot >= cosA && pr.state !== 'fly') {
-      pr.state = 'fly'; pr.t = 0;
-      pr.pos.copy(pr.d).multiplyScalar(radiusLocal(pr.d) + 0.3);
-      _v1.subVectors(pr.pos, cLocal).normalize();
-      pr.vel.copy(_v1).multiplyScalar(rand(6, 14)).addScaledVector(pr.d, rand(8, 16));
-      pr.spin.set(rand(-8, 8), rand(-8, 8), rand(-8, 8));
-    } else if (dot >= cosFlee && pr.state === 'walk') {
-      pr.panic = rand(5, 9);
-      // uciekaj od wybuchu (kierunek styczny do powierzchni)
-      _v1.subVectors(pr.d, c);
-      pr.h.copy(_v1).addScaledVector(pr.d, -_v1.dot(pr.d));
-      if (pr.h.lengthSq() < 1e-8) pr.h.set(1, 0, 0).addScaledVector(pr.d, -pr.d.x);
-      pr.h.normalize();
-    }
+    if (pr.state !== 'walk') continue;
+    const dot = pr.d.dot(w.c);
+    if (dot <= c0 && dot > c1) { if (s > 0.45) throwPerson(pr, w.c); else scare(pr, w.c); }
   }
-  if (changed) refreshStatic();
-  void pointWorld;
 }
 export function impact(point, R, outNormal = new THREE.Vector3()) {
   if (!alive) return outNormal.set(0, 1, 0);
   const Rm = Math.min(60, R * 5);
   crater(point, Rm);
   spawnDebris(point, Math.min(Rm, 30), outNormal);
+  if (Rm > 8) city.shockwave(localDir(point, _v3), Rm);
   return outNormal.subVectors(point, planet.position).normalize();
 }
-export function wallDecal() { /* na planecie wszystko jest "dnem" */ }
-export function pillarHit() { return false; }
+// trafienie w ścianę budynku: podmuch na tej wysokości, a gdy grunt jest blisko — także krater
+export function wallDecal(point, n, R) {
+  if (!alive) return;
+  const Rm = Math.min(60, R * 5), c = localDir(point, new THREE.Vector3());
+  const pr = _v1.subVectors(point, planet.position).length(), h = pr - radiusLocal(c);
+  if (h < Rm * 0.7) { crater(point, Math.max(3, Rm * (1 - 0.6 * h / Rm))); if (Rm > 8) city.shockwave(c, Rm * 0.8); }
+  else city.blastCity(c, pr, Rm);
+}
+// ściany budynków są twarde (dla gracza, wojowników i pocisków)
+export function pillarHit(p, margin, outN) {
+  if (!alive) return false;
+  const h = city.buildingAt(planet.worldToLocal(_sp.copy(p)), margin);
+  if (!h) return false;
+  if (outN) outN.copy(h.n).applyQuaternion(planet.quaternion);
+  return true;
+}
+// turbo lot przebija budynek na wylot
+export function ram(p, dir) {
+  if (!alive) return false;
+  return city.ram(planet.worldToLocal(_sp.copy(p)), _sf.copy(dir).applyQuaternion(_qi.copy(planet.quaternion).invert()));
+}
 export function isOpen() { return true; }
 
 // ---------------------------------------------------------------------------
@@ -632,77 +697,51 @@ function updatePeople(dt, t) {
 // ---------------------------------------------------------------------------
 // Zniszczenie planety (w pełni naładowana wielka kula)
 // ---------------------------------------------------------------------------
-const DS = { on: false, t: 0, chunks: [], core: null, ring: null, cracks: null, point: new THREE.Vector3() };
-const coreMat = new THREE.MeshBasicMaterial({ color: 0xffd090, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
-const ringMat = new THREE.MeshBasicMaterial({ color: 0xffc080, transparent: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const DS = { on: false, regrow: 0 };
+const lastHead = new THREE.Vector3(0, 2, 0);
 export function isAlive() { return alive; }
 export function destroyPlanet(pointWorld) {
   if (!alive || DS.on) return;
-  DS.on = true; DS.t = 0; DS.burst = false;
-  DS.point.copy(pointWorld);
-  // świecące pęknięcia po powierzchni
-  const segs = [];
-  for (let k = 0; k < 34; k++) {
-    let d = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
-    const axis = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
-    for (let j = 0; j < 14; j++) {
-      const n = d.clone().applyAxisAngle(axis, rand(0.04, 0.09)).applyAxisAngle(d, rand(-0.3, 0.3)).normalize();
-      for (const off of [0.6, 1.0, 1.4]) segs.push(...d.clone().multiplyScalar(Math.max(radiusLocal(d), SEA) + off).toArray(), ...n.clone().multiplyScalar(Math.max(radiusLocal(n), SEA) + off).toArray());
-      d = n;
+  DS.on = true;
+  const hit = localDir(pointWorld, new THREE.Vector3());
+  startShatter(hit, localDir(lastHead, new THREE.Vector3()));
+  // fala obiega całą planetę razem z pęknięciami i kładzie wszystko po drodze
+  city.shockwave(hit, 20, { max: Math.PI * R0 * 0.98, speed: Math.PI * R0 / (T_CRACK * 0.95), height: 10, kill: true });
+}
+const hooks = {
+  head: lastHead,
+  data: () => ({ dirs, radii, colors, normals: geo.attributes.normal.array }),
+  // zwykłą powierzchnię zastępują płyty
+  onLift() {
+    alive = false;
+    for (const o of [surface, ocean, trunks, crowns, people]) o.visible = false;
+    city.clearCity(); city.setCityVisible(false);
+    for (const L of lev) planet.remove(L.m);
+    lev.length = 0;
+    // kłęby pyłu wokół gracza maskują podmianę
+    const up = localDir(lastHead, new THREE.Vector3());
+    for (let k = 0; k < 40; k++) {
+      _v1.copy(up).add(_v2.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(0.42)).normalize();
+      city.puff(_v2.copy(_v1).multiplyScalar(R0 + 2), _v3.copy(_v1).multiplyScalar(rand(4, 12)), rand(6, 12), 6, rand(2.5, 5), [0.2, 0.12, 0.08], 0.6);
     }
-  }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(segs, 3));
-  DS.cracks = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xffb050, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthTest: false, fog: false }));
-  planet.add(DS.cracks);
-  sfx.transform(3);
-}
-function burst() {
-  DS.burst = true;
-  alive = false;
-  for (const o of [surface, ocean, atmo, houses, roofs, towers, trunks, crowns, people, DS.cracks]) o.visible = false;
-  for (const L of lev) planet.remove(L.m);
-  lev.length = 0;
-  const center = planet.position.clone();
-  boom(center.clone().addScaledVector(_v1.subVectors(DS.point, center).normalize(), R0 * 0.6), 22, { big: true, color: 0xff8030, hot: 0xffffff, spark: 0xffd090 });
-  sfx.explode(DS.point, 8); sfx.explode(center, 8);
-  // odłamki planety
-  const chunkMat = [new THREE.MeshLambertMaterial({ color: 0x6a5a48, emissive: 0x401000, flatShading: true }),
-    new THREE.MeshLambertMaterial({ color: 0x4a7a38, emissive: 0x301000, flatShading: true }),
-    new THREE.MeshLambertMaterial({ color: 0x3a3030, emissive: 0x802000, flatShading: true })];
-  const geoC = new THREE.DodecahedronGeometry(1, 1);
-  for (let k = 0; k < 70; k++) {
-    const d = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
-    const m = new THREE.Mesh(geoC, chunkMat[k % 3]);
-    const s = rand(5, 22);
-    m.scale.set(s, s * rand(0.5, 1), s * rand(0.6, 1));
-    m.position.copy(center).addScaledVector(d, R0 * rand(0.35, 0.9));
-    scene.add(m);
-    DS.chunks.push({ m, vel: d.multiplyScalar(rand(12, 55)), spin: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(0.8) });
-  }
-  DS.core = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), coreMat);
-  DS.core.position.copy(center); scene.add(DS.core);
-  DS.ring = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 160), ringMat);
-  DS.ring.position.copy(center);
-  DS.ring.lookAt(_v1.copy(center).add(new THREE.Vector3(rand(-0.3, 0.3), 1, rand(-0.3, 0.3)).normalize()));
-  scene.add(DS.ring);
-  // statki też lecą
-  for (const s of ships) if (s.alive) { s.alive = false; s.mesh.visible = false; s.respawn = 999; }
-}
+  },
+  onBurst() {
+    for (const s of ships) if (s.alive) { s.alive = false; s.mesh.visible = false; s.respawn = 999; }
+  },
+};
 function regenerate() {
-  for (const c of DS.chunks) scene.remove(c.m);
-  DS.chunks.length = 0;
-  if (DS.core) scene.remove(DS.core);
-  if (DS.ring) scene.remove(DS.ring);
-  if (DS.cracks) { planet.remove(DS.cracks); DS.cracks.geometry.dispose(); }
+  endShatter();
   DS.on = false;
   craters.length = 0;
-  for (const d of debris) planet.remove(d.m);
-  debris.length = 0;
-  buildSurface();
+  heats.fill(0);
+  resetSurface();
   populate();
   initShips();
   alive = true;
-  for (const o of [surface, ocean, atmo, houses, roofs, towers, trunks, crowns, people]) o.visible = true;
+  for (const o of [surface, ocean, atmo, trunks, crowns, people]) o.visible = true;
+  city.setCityVisible(true);
+  ocean.material.opacity = 0.86; ocean.material.emissive.setRGB(0, 0, 0); ocean.scale.setScalar(1);
+  atmo.material.uniforms.uColor.value.setHex(0x4a90ff); atmo.material.uniforms.uK.value = 1;
   planet.scale.setScalar(0.02);
   DS.grow = 0;
 }
@@ -712,33 +751,37 @@ function updateDestruction(dt) {
     planet.scale.setScalar(Math.max(0.02, 1 - Math.pow(1 - DS.grow, 3)));
   }
   if (!DS.on) return;
-  DS.t += dt;
-  if (!DS.burst) {
-    const k = Math.min(1, DS.t / 2.2);
-    surfMat.emissive.setRGB(1, 0.35, 0.08).multiplyScalar(k * 0.8);
+  updateShatter(dt, hooks);
+  const t = shatterState.t;
+  if (!shatterState.lifted) {
+    // ocean wrze, czerwienieje i znika; drży cały glob
+    const k = clamp(t / T_CRACK, 0, 1);
     ocean.material.emissive.setRGB(1, 0.3, 0.05).multiplyScalar(k * 0.9);
-    atmo.material.uniforms.uColor.value.setRGB(0.43 + k * 0.57, 0.7 - k * 0.3, 1 - k * 0.8);
-    DS.cracks.material.opacity = k;
-    planet.position.copy(CENTER).add(_v1.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(k * 1.2));
-    if (DS.t >= 2.2) { planet.position.copy(CENTER); surfMat.emissive.setRGB(0, 0, 0); ocean.material.emissive.setRGB(0, 0, 0); atmo.material.uniforms.uColor.value.setHex(0x6fb4ff); burst(); }
-    return;
+    ocean.material.opacity = 0.86 * (1 - smooth(0.55, 1, k)); ocean.scale.setScalar(1 - k * 0.012);
+    atmo.material.uniforms.uColor.value.setRGB(0.07 + k * 0.9, 0.28 - k * 0.12, 1 - k * 0.96); atmo.material.uniforms.uK.value = 1 - k * 0.45;
   }
-  const bt = DS.t - 2.2;
-  for (const c of DS.chunks) {
-    c.m.position.addScaledVector(c.vel, dt);
-    c.m.rotation.x += c.spin.x * dt; c.m.rotation.y += c.spin.y * dt;
-    if (bt > 14) c.m.scale.multiplyScalar(Math.pow(0.2, dt));
+  const shake = shatterState.burst ? 0 : clamp(t / T_CRACK, 0, 1);
+  planet.position.copy(CENTER).add(_v1.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(shake * 0.35));
+  if (shatterState.burst) {
+    planet.position.copy(CENTER);
+    const bt = shatterState.bt;
+    atmo.material.uniforms.uK.value = Math.max(0, 0.55 - bt / 2);
+    if (bt > 15) fadeShatter(Math.pow(0.15, dt));
+    if (bt > 18) regenerate();
   }
-  const ce = 1 - Math.pow(1 - Math.min(1, bt / 2.5), 2);
-  DS.core.scale.setScalar(20 + ce * 150);
-  coreMat.opacity = Math.max(0, 1 - bt / 3);
-  DS.ring.scale.setScalar(10 + bt * 260);
-  ringMat.opacity = Math.max(0, 0.9 - bt / 9);
-  if (bt > 17) regenerate();
+}
+// żar kraterów stygnie, fale w gruncie podążają za ścianą kurzu
+function updateSurfaceFx(dt) {
+  for (let i = 0; i < NH; i++) { heats[i] = Math.max(0, heats[i] - dt * 0.14); surfU.uHk.value[i] = heats[i]; }
+  for (let i = 0; i < NW; i++) {
+    const w = city.waves[city.waves.length - 1 - i];
+    if (w) { surfU.uW.value[i].set(w.c.x, w.c.y, w.c.z, w.front); surfU.uWA.value[i] = w.amp * (1 - w.front / w.max) * (w.kill ? 1.6 : 1); }
+    else surfU.uWA.value[i] = 0;
+  }
 }
 export function destructionText() {
   if (!DS.on) return '';
-  return DS.burst ? (DS.t - 2.2 > 12 ? 'Nowa planeta za chwilę…' : 'PLANETA ZNISZCZONA!') : 'Planeta pęka!';
+  return shatterState.burst ? (shatterState.bt > 13 ? 'Nowa planeta za chwilę…' : 'PLANETA ZNISZCZONA!') : shatterState.lifted ? 'Skorupa się rozpada!' : 'Planeta pęka!';
 }
 
 // ---------------------------------------------------------------------------
@@ -761,7 +804,9 @@ export function updateWorld(dt) {
   const t = performance.now() / 1000;
   if (alive) { updatePeople(dt, t); }
   updateShips(dt);
-  updateDebris(dt);
+  updateTrees(dt);
+  city.updateCity(dt);
+  updateSurfaceFx(dt);
   updateDestruction(dt);
 }
 export function setWorldMode() {
@@ -773,6 +818,8 @@ export function setWorldMode() {
 // --- start: planeta z miasteczkiem dokładnie pod graczem ---
 export function init() {
   buildSurface();
+  city.initCity({ planet, R0, groundR: radiusLocal, alive: () => alive, onFront, onDown: () => { stats.buildings = Math.max(0, stats.buildings - 1); stats.destroyed++; } });
+  initShatter({ planet, R0, dirs, index: geo.index.array });
   populate();
   initShips();
   if (towns[0]) {

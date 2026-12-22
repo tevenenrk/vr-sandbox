@@ -26,13 +26,13 @@ Symulatory WebXR do testowania na Meta Quest 3 / 3S. Wszystko działa w przeglą
 |---|---|
 | Chwyt jednej ręki (trzymaj), puść | kula z tej dłoni |
 | Chwyt obu, dłonie blisko siebie, puść | fala energii |
-| Chwyt obu, ręce nad głową, puść | wielka kula |
+| Chwyt obu, ręce nad głową, puść | wielka kula — leci tam, gdzie patrzysz (także stromo w dół); pierścień i kropki pokazują tor i miejsce trafienia |
 | Chwyt obu, ręce w dół | aura: ładuje KI (dużo szybciej przy małym życiu) i odnawia staminę |
 | Y (krótko) | przy pełnym KI — wyższy poziom: mocniejsze ciosy, szybciej spada stamina |
 | Y (przytrzymaj) | niższy poziom |
 | Oba spusty | lot w kierunku, w który celujesz; dwa szybkie kliknięcia = **turbo** |
 | Prawa gałka w bok / B | obrót o 30° / powrót na start |
-| Klik lewej gałki / klik prawej gałki | agresja rywala (Bierny → Łatwy → Normalny → Trudny) / muzyka wł./wył. |
+| Klik lewej gałki / klik prawej gałki | agresja rywala (Bierny → Łatwy → Normalny → Trudny) (na planecie: wojownicy Brak → Dwóch → Czterech) / muzyka wł./wył. |
 
 **Pojedynek fal:** gdy ładujesz falę i patrzysz na rywala, on też ładuje swoją. Kiedy puścisz — fale zderzają się w jednym punkcie, który przesuwa się w stronę słabszego. O sile decyduje naładowanie fali, poziom mocy, stamina i to, jak szybko klikasz spust (każde kliknięcie kosztuje odrobinę staminy). Kto przegra, obrywa wielkim wybuchem.
 
@@ -69,7 +69,10 @@ Planeta ma ok. 160 m promienia, ludzie są twojej wielkości. Można wznieść s
 - **Aura przy ziemi** (ręce w dół + oba chwyty): pod tobą rośnie krater, wokół unoszą się głazy (spadają, gdy puścisz).
 - **Fala energii / kule**: kratery niszczą budynki i drzewa, ludzie w pobliżu uciekają, a trafieni wylatują w powietrze.
 - **Statki na orbicie**: kule same lekko naprowadzają się na statek w stożku ok. 20°; zestrzelony statek spada i robi krater.
-- **W pełni naładowana wielka kula** (ręce w górę, aż kula przestanie rosnąć): planeta pęka, wybucha i rozpada się na odłamki; po ok. 17 s powstaje nowa.
+- **W pełni naładowana wielka kula** (ręce w górę, aż kula przestanie rosnąć): planeta pęka, wybucha i rozpada się na odłamki; po ok. 25 s powstaje nowa. Pęknięcia biegną od miejsca trafienia, skorupa rozchodzi się na płyty z prawdziwego terenu, a w szczelinach widać jądro.
+- **Celowanie wielką kulą:** patrz na cel. Gdy patrzysz poziomo z wysoka, kula sama zakręca za krzywizną planety; w kosmos (np. w statki) leci dopiero, gdy spojrzysz wyraźnie w górę. Czerwony znacznik = pełna moc.
+- **Budynki** mają po kilka pięter (wieże do ok. 60 m). Blisko wybuchu są rozrywane, dalej przewracają się albo składają piętro po piętrze, a jeszcze dalej tylko się trzęsą — niszczy je fala uderzeniowa, która biegnie po ziemi. Zwykły lot zatrzymuje się na ścianie, turbo ją przebija.
+- **Wojownicy:** ta sama postać co rywal z kanionu, tylko słaba (mało życia, lekkie ciosy). Wybór na stronie startowej: Brak / Dwóch / Czterech, w goglach klik lewej gałki. Do zwarcia podlatuje naraz tylko jeden.
 
 Trening i gra we dwoje są dostępne w trybie kanionu.
 
@@ -87,8 +90,8 @@ Na stronie symulatora jest przycisk **Własny model rywala (.glb)**. Model musi 
 
 ## Podgląd na komputerze
 
-Lewa ręka: `Q` spust, `A` chwyt, `Z` blok. Prawa: `E`, `D`, `C`. Pozy rąk: `1` razem, `2` w górę, `3` w dół. `Spacja` = fala, `T` = poziom (przytrzymaj = niżej), `Shift` + `Q`+`E` = turbo, `V` (trzymaj, kółko myszy) = teleport, `X` 2× = teleport za rywalem, `N` = pomiń krok treningu, `G` = agresja, `M` = muzyka, `R` = powrót, mysz = rozglądanie.
+Lewa ręka: `Q` spust, `A` chwyt, `Z` blok. Prawa: `E`, `D`, `C`. Pozy rąk: `1` razem, `2` w górę, `3` w dół. `Spacja` = fala, `T` = poziom (przytrzymaj = niżej), `Shift` + `Q`+`E` = turbo, `V` (trzymaj, kółko myszy) = teleport, `X` 2× = teleport za rywalem, `N` = pomiń krok treningu, `G` = agresja (na planecie: liczba wojowników), `M` = muzyka, `R` = powrót, mysz = rozglądanie.
 
 ## Strojenie gestu
 
-Progi (odległość dłoni, czasy ładowania, zasięg ciosów, siła form) są na górze pliku `sims/energy-ball/main.js` w obiekcie `CFG`. Kod jest podzielony na moduły: `world.js` (kanion, kratery), `enemy.js` (rywal), `avatar.js` (ciało gracza), `fx.js` (efekty), `audio.js` (dźwięki).
+Progi (odległość dłoni, czasy ładowania, zasięg ciosów, siła form) są na górze pliku `sims/energy-ball/main.js` w obiekcie `CFG`. Kod jest podzielony na moduły: `world.js` (kanion, kratery), `planet.js` (mała planeta), `city.js` (budynki, gruz, fala uderzeniowa), `shatter.js` (rozpad planety), `enemy.js` (rywal), `avatar.js` (ciało gracza), `fx.js` (efekty), `audio.js` (dźwięki).

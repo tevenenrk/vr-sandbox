@@ -25,12 +25,12 @@ import { explosions, fading, boomLight, meleeSpark, teleportFlash, EnergyBall, B
 import * as canyonWorld from './world.js';
 import * as planetWorld from './planet.js';
 import { Avatar } from './avatar.js';
-import { Enemy, AGGR } from './enemy.js';
+import { Enemy, AGGR, setEnemyWorld } from './enemy.js';
 
 // tryb: kanion (domyślnie) albo mała planeta (?mode=planet)
 const MODE = new URLSearchParams(location.search).get('mode') === 'planet' ? 'planet' : 'canyon';
 const W = MODE === 'planet' ? planetWorld : canyonWorld;
-if (MODE === 'planet') { canyonWorld.env.visible = false; planetWorld.init(); }
+if (MODE === 'planet') { canyonWorld.env.visible = false; planetWorld.init(); setEnemyWorld(planetWorld); }
 
 const CFG = {
   closeDist: 0.25,       // dłonie bliżej → fala energii zamiast dwóch kul
@@ -285,9 +285,9 @@ function transform(n, head = F.head) {
   P.flash = 0.8; P.flashColor.setHex(0xffd060);
   pulseAll(1, 500);
   msg(`POZIOM ${n}!  Siła ×${CFG.dmgMul[n]}`, 2.5);
-  if (enemy.hittable && (enemy.state === 'melee' || enemy.chestW.distanceTo(head) < 4)) {
-    _v1.subVectors(enemy.chestW, head).setY(0).normalize().multiplyScalar(22).addScaledVector(UP, 6);
-    enemy.launch(_v1.clone(), ctx);
+  for (const e of foes) if (e.hittable && (e.state === 'melee' || e.chestW.distanceTo(head) < 4)) {
+    _v1.subVectors(e.chestW, head).setY(0).normalize().multiplyScalar(22).addScaledVector(UP, 6);
+    e.launch(_v1.clone(), ctx);
   }
 }
 function hurtPlayer(dmg) {
@@ -325,7 +325,11 @@ const EV = { small: 0, kame: 0, giant: 0, flyTime: 0, turbo: 0, level: 0, tp: 0,
 // ---------------------------------------------------------------------------
 // Przeciwnik i kontekst dla jego AI
 // ---------------------------------------------------------------------------
-const enemy = new Enemy();
+// `enemy` = rywal, z którym gracz ma teraz do czynienia. W kanionie zawsze ten sam;
+// na planecie najbliższy ze słabych wojowników (lista `foes`)
+const rival = new Enemy();
+let enemy = rival;
+const foes = [rival];
 const eShots = [];
 const ctx = {
   head: F.head,
@@ -347,11 +351,11 @@ const ctx = {
     msg('Blok!', 0.8);
   },
   hurtPlayer(dmg) { hurtPlayer(dmg); },
-  fireBlast(origin, dir) {
+  fireBlast(origin, dir, owner = enemy) {
     const b = new EnergyBall(RED_STYLE);
     b.radius = 0.14; b.power = 0.5; b.gathering = false;
     b.group.position.copy(origin);
-    eShots.push({ ball: b, vel: dir.multiplyScalar(12 + enemy.level), age: 0 });
+    eShots.push({ ball: b, vel: dir.multiplyScalar(12 + owner.level), age: 0, owner });
     sfx.smallShot();
   },
   meleeStart() {
@@ -365,7 +369,7 @@ const ctx = {
   announce(text) { if (P.msgT <= 0.3) msg(text, 0.7); },
   onSlam(point, speed) { pulseAll(Math.min(1, speed / 30), 150); },
 };
-enemy.onKO = () => { stats.kos++; P.inMelee = false; P.slowmo = 1.2; msg('NOKAUT!', 2.5); };
+rival.onKO = () => { stats.kos++; P.inMelee = false; P.slowmo = 1.2; msg('NOKAUT!', 2.5); };
 
 // ---------------------------------------------------------------------------
 // Ataki energią
@@ -382,7 +386,7 @@ function aimAssist(dir, origin) {
     const ang = Math.acos(clamp(_v1.dot(dir), -1, 1));
     if (ang < maxAng && ang < bestAng) { bestAng = ang; best = p; }
   };
-  if (enemy.hittable) consider(enemy.chestW, CFG.aimEnemy);
+  for (const e of foes) if (e.hittable) consider(e.chestW, CFG.aimEnemy);
   for (const t of targets) if (t.alive) consider(t.group.position, CFG.aim);
   if (W.aimTargets) for (const sp of W.aimTargets(aimList)) consider(sp, CFG.aimEnemy);
   if (best) dir.lerp(_v1.subVectors(best, origin).normalize(), 0.75).normalize();
@@ -689,22 +693,121 @@ function growGiant(dt) {
   if (K.giantHum) K.giantHum.update(b.power);
   if (Math.random() < dt * 4) pulseAll(0.15 + b.power * 0.3, 40);
 }
+// Celowanie: kula leci tam, gdzie patrzysz — także stromo w dół. Punkt upadku pokazuje pierścień
+// na ziemi i łuk toru. Na planecie spojrzenie tuż nad horyzont też trafia (kula zakręca za krzywizną);
+// dopiero wyraźnie w górę leci w kosmos, np. na statki.
+const GA = { on: false, hit: false, foe: null, a: new THREE.Vector3(), c: new THREE.Vector3(), b: new THREE.Vector3(), n: new THREE.Vector3(0, 1, 0), dir: new THREE.Vector3() };
+const GA_N = 28;
+const gaLineGeo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(GA_N * 3), 3));
+const gaMat = new THREE.PointsMaterial({ map: glowTex, color: 0x9fe8ff, size: 13, sizeAttenuation: false, transparent: true, opacity: 0.95, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending, fog: false });
+const gaLine = new THREE.Points(gaLineGeo, gaMat);
+const gaRingMat = new THREE.MeshBasicMaterial({ color: 0x9fe8ff, transparent: true, opacity: MODE === 'planet' ? 0.8 : 0.45, side: THREE.DoubleSide, depthTest: false, blending: THREE.AdditiveBlending, fog: false });
+const gaRing = new THREE.Mesh(new THREE.RingGeometry(0.86, 1, 56).rotateX(-Math.PI / 2), gaRingMat);
+const gaDot = new THREE.Mesh(new THREE.RingGeometry(0.0, 0.06, 20).rotateX(-Math.PI / 2), gaRingMat);
+gaRing.add(gaDot);
+for (const o of [gaLine, gaRing, gaDot]) { o.frustumCulled = false; o.renderOrder = 28; }
+gaLine.visible = gaRing.visible = false;
+scene.add(gaLine, gaRing);
+
+// pierwszy punkt terenu lub ściany na promieniu (null = nic po drodze)
+function rayGround(o, d, max, out) {
+  let step = 1.2;
+  for (let s = 1; s < max; s += step) {
+    _v2.copy(o).addScaledVector(d, s);
+    if (W.below(_v2)) { _v3.copy(o).addScaledVector(d, Math.max(0, s - step)); W.findSurface(_v3.clone(), _v2.clone(), out); return s; }
+    if (W.pillarHit(_v2, 0, _n)) { out.copy(_v2); return s; }
+    step = Math.min(3, 1.2 + s * 0.02);
+  }
+  return 0;
+}
+function aimGiant() {
+  const b = K.giant, r = b.radius;
+  GA.a.copy(b.group.position);
+  GA.dir.copy(F.fwd);
+  GA.foe = null;
+  const planetAim = MODE === 'planet' && W.isAlive();
+  const dist = rayGround(F.head, F.fwd, planetAim ? 330 : 125, GA.b);
+  GA.hit = dist > 0;
+  if (!GA.hit && planetAim) {
+    // promień przeszedł nad horyzontem, ale gracz patrzy w dół, poziomo albo ledwo w górę (do ok. 10°)
+    // → najdalszy widoczny punkt planety w tym kierunku
+    const R = F.head.y - W.CENTER.y, dip = Math.acos(clamp(W.R0 / R, 0, 1));
+    if (F.fwd.y < 0.17) {
+      const ang = Math.max(0.12, dip * 0.85);
+      GA.b.copy(F.fwdFlat).multiplyScalar(Math.sin(ang)).addScaledVector(UP, Math.cos(ang)).multiplyScalar(W.R0).add(W.CENTER);
+      const h = W.heightAt(GA.b.x, GA.b.z); if (h > -1e8) GA.b.y = h;
+      GA.hit = true;
+    }
+  }
+  if (!GA.hit || !planetAim) {
+    // rywal albo statek blisko środka spojrzenia (teren ma na planecie pierwszeństwo)
+    const d2 = aimAssist(GA.dir.clone(), GA.a);
+    if (d2.angleTo(GA.dir) > 0.001) { GA.dir.copy(d2); GA.hit = false; GA.foe = true; }
+    else if (GA.hit) GA.dir.subVectors(GA.b, GA.a).normalize();
+  }
+  if (GA.hit) {
+    if (planetAim) {
+      // tor łukiem: najpierw przed siebie (żeby kula nie przeszła przez gracza), potem stromo w dół
+      GA.c.copy(GA.b).sub(GA.a); const flat = Math.hypot(GA.c.x, GA.c.z);
+      const ahead = Math.max(r * 1.5 + 2.5, flat * 0.45);
+      GA.c.copy(GA.a).addScaledVector(F.fwdFlat, ahead); GA.c.y += Math.min(4, flat * 0.03);
+      // cel tuż pod nogami — odsuń go na bezpieczną odległość od gracza
+      const away = Math.hypot(GA.b.x - F.head.x, GA.b.z - F.head.z), min = r + 2.5;
+      if (away < min) { GA.b.addScaledVector(F.fwdFlat, min - away); const h = W.heightAt(GA.b.x, GA.b.z); if (h > -1e8) GA.b.y = h; }
+    } else GA.c.lerpVectors(GA.a, GA.b, 0.5);
+    W.normalAt(GA.b.x, GA.b.z, GA.n);
+  } else {
+    GA.b.copy(GA.a).addScaledVector(GA.dir, 90); GA.c.lerpVectors(GA.a, GA.b, 0.5);
+  }
+}
+const bez = (a, c, b, t, out) => out.copy(a).multiplyScalar((1 - t) * (1 - t)).addScaledVector(c, 2 * t * (1 - t)).addScaledVector(b, t * t);
+function showGiantAim(on) {
+  const full = on && MODE === 'planet' && K.giant.power >= 0.95;
+  gaLine.visible = on;
+  gaRing.visible = on && GA.hit;
+  if (!on) return;
+  const p = gaLineGeo.attributes.position;
+  for (let i = 0; i < GA_N; i++) { bez(GA.a, GA.c, GA.b, 0.06 + 0.94 * i / (GA_N - 1), _v1); p.setXYZ(i, _v1.x, _v1.y, _v1.z); }
+  p.needsUpdate = true;
+  // niebieski = zwykły rzut, czerwony = pełna moc (rozsadzi planetę), blady = leci w niebo
+  const col = full && GA.hit ? 0xff5a30 : GA.hit || GA.foe ? 0x9fe8ff : 0x7a86a8;
+  gaMat.color.setHex(col); gaRingMat.color.setHex(col);
+  if (GA.hit) {
+    gaRing.position.copy(GA.b).addScaledVector(GA.n, 0.4);
+    gaRing.quaternion.setFromUnitVectors(UP, GA.n);
+    gaRing.scale.setScalar(Math.max(1.5, K.giant.radius * (MODE === 'planet' ? 2.4 : 1.6), GA.b.distanceTo(F.head) * 0.05) * (1 + Math.sin(clock.elapsedTime * 6) * 0.05));
+  }
+}
 function throwGiant() {
   const b = K.giant;
+  if (b) aimGiant();
   K.giant = null;
   K.giantHum = stopHum(K.giantHum);
   if (!b) return;
   if (b.radius < CFG.giantMin || !spend(35)) { fizzleBall(b); return; }
   EV.giant++;
   b.gathering = false;
-  const dir = F.fwd.clone();
-  if (dir.y > 0.2) dir.y = 0.2;
-  dir.normalize();
-  aimAssist(dir, b.group.position);
-  netShot(projectiles[projectiles.push({ kind: 'giant', ball: b, beam: null, vel: dir.multiplyScalar(8 + P.form * 2), speed: 8, charge: b.power, age: 0, origin: b.group.position.clone(), prev: new THREE.Vector3() }) - 1]);
+  const speed = (MODE === 'planet' ? 15 : 9) + P.form * 2;
+  const p = { kind: 'giant', ball: b, beam: null, vel: GA.dir.clone().multiplyScalar(speed), speed, charge: b.power, age: 0, origin: b.group.position.clone(), prev: new THREE.Vector3() };
+  // na planecie kula leci po narysowanym łuku i przyspiesza
+  if (GA.hit && MODE === 'planet') { p.path = { a: GA.a.clone(), c: GA.c.clone(), b: GA.b.clone(), t: 0 }; p.vel.subVectors(GA.c, GA.a).setLength(speed); }
+  projectiles.push(p);
+  netShot(p);
   stats.shots++;
   sfx.fire(1, true);
   pulseAll(1, 400);
+}
+// krok po łuku ze stałą (rosnącą) prędkością; za końcem łuku kula leci dalej prosto
+function stepPath(p, pos, dt) {
+  const q = p.path;
+  p.speed = Math.min(48, p.speed + 11 * dt);
+  // pochodna krzywej → ile parametru odpowiada przebytej drodze
+  _v1.subVectors(q.c, q.a).multiplyScalar(2 * (1 - q.t)).addScaledVector(_v2.subVectors(q.b, q.c), 2 * q.t);
+  const len = Math.max(0.5, _v1.length());
+  q.t = Math.min(1, q.t + p.speed * dt / len);
+  p.vel.copy(_v1).multiplyScalar(p.speed / len);
+  bez(q.a, q.c, q.b, q.t, pos);
+  if (q.t >= 1) p.path = null;
 }
 
 // --- aura (ręce w dół) ---
@@ -744,7 +847,7 @@ function updateKi(dt) {
       if (!(L.grp && R.grp)) { fireKame(); if (K.mode !== 'struggle') K.mode = 'wait'; } else updateKame(dt);
       break;
     case 'giant':
-      if (!(L.grp && R.grp)) { throwGiant(); K.mode = 'wait'; } else growGiant(dt);
+      if (!(L.grp && R.grp)) { throwGiant(); K.mode = 'wait'; } else { growGiant(dt); if (K.giant.radius >= CFG.giantMin) aimGiant(); }
       break;
     case 'aura':
       if (!(L.grp && R.grp)) { aura.powering = false; K.auraHum = stopHum(K.auraHum); K.mode = 'wait'; } else powering(dt);
@@ -1009,7 +1112,19 @@ function moveRig(dt) {
       if (climb < 1.2) step.y += climb;               // łagodne zbocze — wznieś się
       else { step.x = 0; step.z = 0; FLY.speed *= 0.6; } // ściana — stop
     }
-    if (W.pillarHit(_v3.set(nx, ny - 0.5, nz), 0.4, _n)) { step.x = 0; step.z = 0; }
+    if (MODE === 'planet') {
+      // turbo przebija budynki, zwykły lot ślizga się po ścianach
+      _v3.set(nx, ny - 0.5, nz);
+      if (FLY.turbo && FLY.speed > 14) {
+        if (W.ram(_v3, FLY.dir)) {
+          boom(_v3.clone().addScaledVector(FLY.dir, 3), 0.9, { light: false, color: 0xc8a070, hot: 0xffe0b0, spark: 0xffd090, fire: false, flash: 0.3 });
+          sfx.explode(_v3, 1.6); pulseAll(1, 180); P.hitStop = Math.max(P.hitStop, 0.05); FLY.speed *= 0.8;
+        }
+      } else if (W.pillarHit(_v3, 0.5, _n) && !W.pillarHit(_v1.set(F.head.x, F.head.y - 0.5, F.head.z), 0.45, new THREE.Vector3())) {
+        W.pillarHit(_v3, 0.5, _n);
+        step.addScaledVector(_n, -Math.min(0, step.dot(_n)));
+      }
+    } else if (W.pillarHit(_v3.set(nx, ny - 0.5, nz), 0.4, _n)) { step.x = 0; step.z = 0; }
     rig.position.add(step);
     const r = Math.hypot(rig.position.x, rig.position.z);
     if (r > W.ARENA_RADIUS - 3) { rig.position.x *= (W.ARENA_RADIUS - 3) / r; rig.position.z *= (W.ARENA_RADIUS - 3) / r; }
@@ -1036,7 +1151,7 @@ function updateButtonsXR() {
     }
     // kliknięcie lewej gałki → agresja rywala, prawej → muzyka
     const stick = !!(gp.buttons[3] && gp.buttons[3].pressed);
-    if (stick && !st.pStick) { if (st.handedness === 'left') cycleAggr(); else toggleMusic(); }
+    if (stick && !st.pStick) { if (st.handedness === 'left') { if (MODE === 'planet') cycleMinions(); else cycleAggr(); } else toggleMusic(); }
     st.pStick = stick;
     if (st.handedness === 'right' && st.back && !st.pBack) {
       if (trainingSkip()) { st.pBack = st.back; continue; }
@@ -1093,9 +1208,10 @@ function detonate(p, pos, surface) {
   for (const t of targets) {
     if (t.alive && t.group.position.distanceTo(pos) < blast + t.radius) { t.destroy(pos); stats.hits++; }
   }
-  if (!p.hitEnemy && enemy.hittable && enemy.chestW.distanceTo(pos) < blast) {
-    const dir = _v1.subVectors(enemy.chestW, pos).normalize().clone();
-    enemy.hitByBall(ballDamage(p) * 0.6, dir, p.kind === 'giant', ctx);
+  for (const e of foes) {
+    if (p.hitEnemy === e || !e.hittable || e.chestW.distanceTo(pos) >= blast) continue;
+    const dir = _v1.subVectors(e.chestW, pos).normalize().clone();
+    e.hitByBall(ballDamage(p) * 0.6, dir, p.kind === 'giant', ctx);
   }
   fadeBall(p.ball);
 }
@@ -1106,16 +1222,20 @@ function updateProjectiles(dt, t) {
     p.age += dt;
     const pos = p.ball.group.position;
     p.prev.copy(pos);
-    pos.addScaledVector(p.vel, dt);
+    if (p.path) stepPath(p, pos, dt); else pos.addScaledVector(p.vel, dt);
     p.ball.update(dt, t);
     const r = p.ball.radius;
     let done = false;
 
-    if (enemy.hittable && pos.distanceTo(enemy.chestW) < enemy.radius + r) {
+    const hitE = foes.find(e => e.hittable && pos.distanceTo(e.chestW) < e.radius + r);
+    if (hitE && hitE.minion && p.kind === 'giant') {
+      // wielka kula zmiata słabego wojownika i leci dalej
+      if (p.hitEnemy !== hitE) { p.hitEnemy = hitE; hitE.hitByBall(ballDamage(p), p.vel.clone().normalize(), true, ctx); stats.hits++; }
+    } else if (hitE) {
       const dir = p.vel.clone().normalize();
       const strong = p.kind === 'giant' || (p.kind === 'kame' && p.charge > 0.45);
-      enemy.hitByBall(ballDamage(p), dir, strong, ctx);
-      p.hitEnemy = true;
+      hitE.hitByBall(ballDamage(p), dir, strong, ctx);
+      p.hitEnemy = hitE;
       stats.hits++;
       msg(strong ? 'Potężne trafienie!' : 'Trafienie!', 1);
       detonate(p, pos, null);
@@ -1152,7 +1272,7 @@ function updateProjectiles(dt, t) {
       done = true;
     }
     if (!done && W.pillarHit(pos, r * 0.6, _n)) { detonate(p, pos.clone(), { wallN: _n.clone() }); done = true; }
-    if (!done && (pos.distanceTo(p.origin) > (MODE === 'planet' ? 700 : 130) || p.age > 15)) { fadeBall(p.ball); done = true; }
+    if (!done && (pos.distanceTo(p.origin) > (MODE === 'planet' ? 700 : 130) || p.age > (MODE === 'planet' ? 40 : 15))) { fadeBall(p.ball); done = true; }
     if (done) { projectiles.splice(i, 1); p.dead = true; }
   }
 
@@ -1185,7 +1305,8 @@ function updateProjectiles(dt, t) {
     // blok = odbicie z powrotem w rywala
     const deskBlock = !renderer.xr.isPresenting && (keys.KeyZ || keys.KeyC) && pos.distanceTo(F.head) < 1.0;
     if (deskBlock || (inputs.some(st => st.blocking) && pos.distanceTo(F.head) < 1.1)) {
-      const dir = _v1.subVectors(enemy.chestW, pos).normalize().clone();
+      const back = s.owner && s.owner.hittable ? s.owner : enemy;
+      const dir = back.hittable ? _v1.subVectors(back.chestW, pos).normalize().clone() : s.vel.clone().negate().normalize();
       projectiles.push({ kind: 'small', ball: s.ball, vel: dir.multiplyScalar(22), charge: 0.7, age: 0, origin: pos.clone(), prev: new THREE.Vector3() });
       sfx.block(pos); hitSpark(pos, 0.4, 0xffd0d0); msg('Odbite!', 1);
       eShots.splice(i, 1);
@@ -1195,10 +1316,15 @@ function updateProjectiles(dt, t) {
     const sr = s.ball.radius;
     if (pos.distanceTo(F.head) < 0.25 + sr || pos.distanceTo(torso) < 0.3 + sr) {
       boom(pos, 0.3, { light: false, color: 0xff3a3a, spark: 0xffb0b0 });
-      hurtPlayer((9 + enemy.level) * enemy.A.dmg * (sr > 0.2 ? 2 : 1));
+      hurtPlayer((9 + (s.owner || enemy).level) * (s.owner || enemy).A.dmg * (sr > 0.2 ? 2 : 1));
+      gone = true;
+    } else if (MODE === 'planet' && W.pillarHit(pos, sr, _n)) {
+      W.wallDecal(pos, _n, 0.6);
+      boom(pos, 0.35, { color: 0xff3a3a, spark: 0xffb0b0 });
+      sfx.explode(pos, 0.4);
       gone = true;
     } else if (pos.y < W.heightAt(pos.x, pos.z)) {
-      W.impact(pos, 0.8, _n);
+      W.impact(pos, s.owner && s.owner.minion ? 0.6 : 0.8, _n);
       boom(pos, 0.35, { color: 0xff3a3a, spark: 0xffb0b0, ground: _n.y > 0.6 });
       sfx.explode(pos, 0.4);
       gone = true;
@@ -1310,7 +1436,7 @@ const hud = (() => {
     g.fillStyle = '#10131c'; g.font = 'bold 24px system-ui, sans-serif'; g.fillText(label, 26, y + 26);
   }
   function draw() {
-    const key = `${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${P.msgT > 0 ? P.msg : ''}`;
+    const key = `${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed + '|' + stats.kos : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${P.msgT > 0 ? P.msg : ''}`;
     if (key === last) return;
     last = key;
     g.clearRect(0, 0, 512, 256);
@@ -1324,7 +1450,7 @@ const hud = (() => {
       bar(116, `MIASTA ${Math.round(ps.buildings / ps.buildings0 * 100)}%   LUDZIE ${ps.people}`, ps.buildings / ps.buildings0, '#7fd06a');
     } else bar(116, `RYWAL ${Math.max(0, Math.round(enemy.hp))}/${enemy.maxHp}`, enemy.hp / enemy.maxHp, '#ff4a5a');
     g.fillStyle = '#ffcf7a'; g.font = 'bold 24px system-ui, sans-serif';
-    if (MODE === 'planet') g.fillText(`Poz. ${P.form}   Statki: ${W.stats.ships}   Zniszczone: ${W.stats.destroyed}`, 18, 178);
+    if (MODE === 'planet') g.fillText(`Poz. ${P.form}   Statki: ${W.stats.ships}   Zniszczone: ${W.stats.destroyed}   KO: ${stats.kos}`, 18, 178);
     else g.fillText(`Poz. ${P.form}  KO: ${stats.kos}  ${AGGR[enemy.aggr].name}${P.inMelee ? '  ⚔' : ''}`, 18, 178);
     if (BS.active) {
       // pasek pojedynku: niebieski = ty, czerwony = rywal
@@ -1366,7 +1492,7 @@ function placeHud() {
   sec(150, 'Energia (chwyt = dolny przycisk)', [
     'Chwyt 1 ręki → kula w dłoni, puść → strzał',
     'Chwyt obu, dłonie razem → fala energii',
-    'Chwyt obu, ręce w górę → wielka kula',
+    'Chwyt obu, ręce w górę → wielka kula: leci, gdzie patrzysz',
     'Oba spusty → lot,  2× szybko → TURBO',
   ]);
   sec(390, 'Walka wręcz — tylko ręce i nogi', [
@@ -1381,7 +1507,7 @@ function placeHud() {
     '(im mniej życia, tym szybciej)',
     'Pełne KI → Y = wyższy poziom, trzymaj Y = niższy',
     'Prawy przy czole + SPUST+CHWYT → teleport (KI)',
-    'B → powrót,  gałki: obrót / klik: agresja, muzyka',
+    MODE === 'planet' ? 'B → powrót,  klik gałki: lewa wojownicy, prawa muzyka' : 'B → powrót,  gałki: obrót / klik: agresja, muzyka',
   ]);
   tex.needsUpdate = true;
 }
@@ -1515,7 +1641,9 @@ function idb(mode, fn) {
 function loadRival(buffer, label) {
   return new Promise((resolve) => {
     gltfLoader.parse(buffer, '', (gltf) => {
-      const r = enemy.setModel(gltf.scene);
+      const copy = cloneSkinned(gltf.scene);
+      const r = rival.setModel(gltf.scene);
+      if (r.ok) { rivalScene = copy; for (const e of MN.pool) dressFoe(e); }
       if (r.ok) rivalInfo.textContent = `Model rywala: ${label}`;
       else rivalInfo.textContent = `Ten model nie ma szkieletu Mixamo (brak kości: ${r.missing.slice(0, 4).join(', ')}…)`;
       resolve(r.ok);
@@ -1534,10 +1662,12 @@ document.getElementById('rival-clear').addEventListener('click', async () => {
   useDefaultRival();
 });
 // domyślna postać (models/fighter.glb): rywal w oryginalnych kolorach, gracz w przebarwionym stroju
-let fighterScene = null;
+let fighterScene = null, rivalScene = null;
 function useDefaultRival() {
-  if (fighterScene) { enemy.setModel(cloneSkinned(fighterScene)); rivalInfo.textContent = 'Rywal: domyślna postać.'; }
-  else enemy.clearModel();
+  rivalScene = null;
+  for (const e of MN.pool) dressFoe(e);
+  if (fighterScene) { rival.setModel(cloneSkinned(fighterScene)); rivalInfo.textContent = 'Rywal: domyślna postać.'; }
+  else rival.clearModel();
 }
 (async () => {
   try {
@@ -1553,7 +1683,7 @@ function useDefaultRival() {
 // klawiatura i mysz (podgląd)
 window.addEventListener('keydown', (e) => {
   if (['Space', 'KeyQ', 'KeyE', 'KeyA', 'KeyD'].includes(e.code)) startAudio();
-  if (e.code === 'KeyG' && !e.repeat) cycleAggr();
+  if (e.code === 'KeyG' && !e.repeat) { if (MODE === 'planet') cycleMinions(); else cycleAggr(); }
   if (e.code === 'KeyN' && !e.repeat) trainingSkip();
   if (e.code === 'KeyM' && !e.repeat) toggleMusic();
   if (e.code === 'Space') e.preventDefault();
@@ -2101,6 +2231,99 @@ document.getElementById('room-join').addEventListener('click', () => {
 document.getElementById('room-leave').addEventListener('click', () => { leaveRoom(); roomStatus.textContent = 'Rozłączono.'; });
 
 // ---------------------------------------------------------------------------
+// Wojownicy na planecie: ta sama postać co rywal, tylko słaba. Liczbę ustawia gracz (0 = spokój).
+// Naraz do zwarcia idzie najwyżej jeden, a między szarżami jest przerwa.
+// ---------------------------------------------------------------------------
+const MINIONS = [{ n: 0, name: 'brak' }, { n: 2, name: 'dwóch' }, { n: 4, name: 'czterech' }];
+const MN = { level: 0, pool: [], rushCD: 12, burst: false };
+const minionBtns = [...document.querySelectorAll('#minions button')];
+function dressFoe(e) {
+  const src = rivalScene || fighterScene;
+  if (!src) return;
+  const m = cloneSkinned(src);
+  // osobne materiały, żeby błysk trafienia nie zapalał wszystkich naraz
+  m.traverse((o) => { if (o.isMesh) o.material = Array.isArray(o.material) ? o.material.map(x => x.clone()) : o.material.clone(); });
+  e.setModel(m);
+}
+function placeMinion(e, first, keepHp = false) {
+  const hp = e.hp;
+  const a = Math.atan2(F.fwdFlat.x, F.fwdFlat.z) + rand(-1.3, 1.3), d = first ? rand(28, 45) : rand(45, 65);
+  e.spawn(true);
+  e.pos.set(F.head.x + Math.sin(a) * d, 0, F.head.z + Math.cos(a) * d);
+  e.pos.y = Math.max(W.heightAt(e.pos.x, e.pos.z) + rand(6, 14), F.head.y + rand(-4, 6));
+  if (keepHp) { e.hp = hp; e.drawHp(); }
+  e.engageCD = 4; e.wpT = 0;
+  teleportFlash(e.pos);
+}
+function setMinions(i, announce = true) {
+  MN.level = clamp(i, 0, MINIONS.length - 1);
+  saveSetting('minions', MN.level);
+  minionBtns.forEach((b) => b.classList.toggle('on', +b.dataset.w === MN.level));
+  if (announce) msg(`Wojownicy: ${MINIONS[MN.level].name}`, 1.5);
+  if (MODE !== 'planet') return;
+  const n = MINIONS[MN.level].n;
+  while (MN.pool.length < n) {
+    const e = new Enemy({ minion: true });
+    e.state = 'gone'; e.root.visible = false; e.wait = 1.5 + MN.pool.length * 2.5; e.fresh = true;
+    e.onKO = () => {
+      stats.kos++;
+      P.slowmo = Math.max(P.slowmo, 0.35);
+      if (enemy === e) P.inMelee = false;
+      e.wait = rand(12, 20);
+      msg('Wojownik pokonany!', 1.2);
+    };
+    dressFoe(e);
+    MN.pool.push(e);
+  }
+  MN.pool.forEach((e, k) => {
+    if (k < n) { if (!foes.includes(e)) foes.push(e); return; }
+    if (e.state === 'melee') e.leaveMelee(ctx);
+    if (e.hittable) teleportFlash(e.pos);
+    e.state = 'gone'; e.root.visible = false; e.wait = 2; e.markMat.opacity = 0;
+    const j = foes.indexOf(e); if (j >= 0) foes.splice(j, 1);
+  });
+  if (!foes.includes(enemy)) enemy = foes[0] || rival;
+}
+if (MODE === 'planet') {
+  ctx.mayRush = () => MN.rushCD <= 0 && !P.inMelee && !foes.some(e => e.state === 'rush' || e.state === 'melee');
+  ctx.mayMelee = (e) => !foes.some(o => o !== e && o.state === 'melee') && !SK.cur;
+  ctx.onEnterMelee = (e) => { enemy = e; MN.rushCD = 14; };
+}
+function updateMinions(dt, t) {
+  MN.rushCD -= dt;
+  const alive = W.isAlive();
+  for (const e of foes) {
+    if (e.state === 'gone') {
+      e.root.visible = false;
+      if (!alive || CS.active) continue;
+      e.wait -= dt;
+      if (e.wait <= 0) { placeMinion(e, e.fresh); e.fresh = false; }
+      continue;
+    }
+    // planeta wybuchła: fala zmiata wojowników
+    if (!alive && e.state !== 'ko') {
+      _v1.subVectors(e.pos, F.head).setY(0).normalize().multiplyScalar(30).addScaledVector(UP, 14);
+      const dir = _v1.clone();
+      if (e.state === 'melee') ctx.meleeEnd();
+      e.damage(1e4); e.vel.copy(dir); e.spinRandom(6);
+    }
+    e.update(dt, t, ctx);
+    // za daleko (odleciał za horyzont albo gracz uciekł) → wraca w pobliże
+    if (e.hittable && e.pos.distanceTo(F.head) > 120) placeMinion(e, false, true);
+  }
+  // z kim teraz walczymy: zwarcie > właśnie wyrzucony w powietrze > najbliższy
+  if (SK.cur || !foes.length) return;
+  let best = foes.find(e => e.state === 'melee') || (enemy.state === 'launched' && enemy.timer < 2 ? enemy : null);
+  if (!best) {
+    let bd = Infinity;
+    for (const e of foes) if (e.hittable) { const d = e.chestW.distanceTo(F.head); if (d < bd) { bd = d; best = e; } }
+  }
+  if (best) enemy = best;
+}
+minionBtns.forEach((b) => b.addEventListener('click', () => setMinions(+b.dataset.w, false)));
+function cycleMinions() { setMinions((MN.level + 1) % MINIONS.length); }
+
+// ---------------------------------------------------------------------------
 // Tryb planety: planeta obraca się pod graczem; obiekty w świecie (pociski, wybuchy)
 // przenosimy tym samym obrotem, żeby nic nie "skakało"
 // ---------------------------------------------------------------------------
@@ -2111,7 +2334,17 @@ function recenterWorld() {
   const C = W.CENTER;
   const rot = (v) => v.sub(C).applyQuaternion(q).add(C);
   rot(rig.position);
-  for (const p of projectiles) { rot(p.ball.group.position); p.vel.applyQuaternion(q); rot(p.origin); rot(p.prev); }
+  for (const p of projectiles) {
+    rot(p.ball.group.position); p.vel.applyQuaternion(q); rot(p.origin); rot(p.prev);
+    if (p.path) { rot(p.path.a); rot(p.path.c); rot(p.path.b); }
+  }
+  for (const s of eShots) { rot(s.ball.group.position); s.vel.applyQuaternion(q); }
+  for (const e of foes) {
+    rot(e.pos); rot(e.wp); e.vel.applyQuaternion(q);
+    if (e.pendingLaunch) e.pendingLaunch.v.applyQuaternion(q);
+    if (e.wallN) e.wallN.applyQuaternion(q);
+    if (e.state !== 'fly' && e.state !== 'rush' && e.state !== 'melee') e.root.quaternion.premultiply(q);
+  }
   for (const B of beams) { rot(B.beam.tail); rot(B.beam.head); }
   for (const e of explosions) rot(e.group.position);
   for (const b of fading) rot(b.group.position);
@@ -2119,16 +2352,27 @@ function recenterWorld() {
   rot(boomLight.position);
   computeHead();
 }
+// po odrodzeniu planety gracz mógł zostać w miejscu jej wnętrza albo daleko w kosmosie
+function keepAbovePlanet() {
+  if (!W.isAlive()) return;
+  const g = W.heightAt(F.head.x, F.head.z);
+  if (g < -1e8) return;
+  if (F.head.y < g + 0.3) { rig.position.y += g + 1.6 - F.head.y; computeHead(); }
+  else if (rig.position.y > W.MAX_Y + 1) { rig.position.y = W.MAX_Y; computeHead(); }
+}
 document.querySelectorAll('.modebtn').forEach((el) => el.classList.toggle('on', el.dataset.m === MODE));
 if (MODE === 'planet') {
   document.title = 'Mała Planeta VR';
   const p = document.querySelector('#overlay > p');
   if (p) p.textContent = 'Lecisz nad małą planetą z miasteczkami, ludźmi i statkami na orbicie. Aura przy ziemi kruszy grunt, fala robi wielkie kratery, a w pełni naładowana wielka kula rozsadza całą planetę.';
-  enemy.state = 'gone'; enemy.root.visible = false; enemy.timer = -1e9;
+  rival.state = 'gone'; rival.root.visible = false; rival.timer = -1e9;
+  foes.length = 0;
   for (const t of targets) { t.alive = false; t.group.visible = false; }
   for (const id of ['room-code', 'room-join', 'room-leave', 'room-status', 'aggr']) { const el = document.getElementById(id); if (el) (el.closest('.room-row') || el).style.display = 'none'; }
   resetRig();
-}
+  computeHead();
+  setMinions(loadSetting('minions', 1), false);
+} else { const el = document.getElementById('minions'); if (el) el.style.display = 'none'; }
 
 // ---------------------------------------------------------------------------
 // Pętla główna
@@ -2234,6 +2478,8 @@ function frame() {
 
   if (MODE !== 'planet') enemy.update(dt, t, ctx);
   else {
+    updateMinions(dt, t);
+    keepAbovePlanet();
     W.auraTick(F.head, dt, aura.level, aura.powering);
     const dtxt = W.destructionText();
     if (dtxt) msg(dtxt, 0.3);
@@ -2243,6 +2489,7 @@ function frame() {
   if (net.connected) sendPose(realDt);
   if (K.kame) K.kame.update(dt, t);
   if (K.giant) K.giant.update(dt, t);
+  showGiantAim(!!K.giant && K.mode === 'giant' && K.giant.radius >= CFG.giantMin);
   for (const st of inputs) if (st.ball) st.ball.update(dt, t);
   updateProjectiles(dt, t);
   if (MODE !== 'planet') for (const tg of targets) tg.update(dt, t);
@@ -2317,4 +2564,4 @@ function frame() {
 renderer.setAnimationLoop(frame);
 
 // do testów w konsoli
-window.__sim = { net, onNet, RK, PK, remoteShots, TP, CS, TR, EV, STEPS, startTraining, BS, music, P, K, F, FLY, HAM, SK, enemy, inputs, stats, aura, avatar, rig, keys, desk, applyDesktopCamera, projectiles, eShots, heightAt: W.heightAt, ctx, addKi, levelUp, boom, impact: W.impact, W, MODE };
+window.__sim = { net, onNet, RK, PK, remoteShots, TP, CS, TR, EV, STEPS, startTraining, BS, music, P, K, F, FLY, HAM, SK, get enemy() { return enemy; }, foes, MN, setMinions, GA, inputs, stats, aura, avatar, rig, keys, desk, applyDesktopCamera, projectiles, eShots, heightAt: W.heightAt, ctx, addKi, levelUp, boom, impact: W.impact, W, MODE };

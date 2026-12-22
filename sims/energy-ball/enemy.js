@@ -2,9 +2,15 @@
 // upada, wbija się w ściany i wraca.
 import * as THREE from 'three';
 import { scene, UP, glowTex, makeLimb, makeJoint, setLimb, solveIK, twoBone, makeCanvasTex, rand, clamp } from './core.js';
-import { heightAt, findSurface, impact, wallDecal, spawnDebris, pillarHit, isOpen, ARENA_RADIUS } from './world.js';
+import * as canyon from './world.js';
 import { boom } from './fx.js';
 import { sfx } from './audio.js';
+
+// świat, w którym walczy rywal (kanion albo planeta) — podmieniany przez setEnemyWorld
+let world = canyon, ARENA_RADIUS = canyon.ARENA_RADIUS;
+export function setEnemyWorld(w) { world = w; ARENA_RADIUS = w.ARENA_RADIUS; }
+const heightAt = (x, z) => world.heightAt(x, z), findSurface = (a, b, o) => world.findSurface(a, b, o), impact = (p, R, n) => world.impact(p, R, n),
+  wallDecal = (p, n, R) => world.wallDecal(p, n, R), spawnDebris = (p, R, n) => world.spawnDebris(p, R, n), pillarHit = (p, m, n) => world.pillarHit(p, m, n), isOpen = (x, z, r) => world.isOpen(x, z, r);
 
 const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 const _n = new THREE.Vector3(), _pn = new THREE.Vector3();
@@ -28,6 +34,9 @@ export const TRAIN = {
   idle: { name: 'Trening', blast: null, rush: null, atk: null, tele: 1, combo: 0, block: 0, dmg: 0.3, beam: 1.0, engageCD: 6 },
   attacker: { name: 'Trening', blast: null, rush: [2, 3], atk: [1.6, 2.2], tele: 1.3, combo: 0, block: 0, dmg: 0.3, beam: 1.0, engageCD: 2 },
 };
+// słaby wojownik na planecie: rzadko szarżuje, bije lekko i nie zmienia form
+export const MINION = { name: 'Wojownik', blast: [6, 11], rush: [30, 55], atk: [2.2, 3.4], tele: 0.95, combo: 0, block: 0.05, dmg: 0.35, beam: 0.6, engageCD: 9 };
+const MINION_HP = 34;
 const MAX_FORMS = [0, 1, 1, 2];
 const roll = (r) => (r ? rand(r[0], r[1]) : Infinity);
 const ZONES = ['high', 'left', 'right', 'low'];
@@ -44,7 +53,9 @@ const REACTIONS = {
 };
 
 export class Enemy {
-  constructor() {
+  constructor({ minion = false } = {}) {
+    this.minion = minion;
+    if (minion) this.trainProfile = MINION;
     this.root = new THREE.Group();
     this.body = new THREE.Group();      // warstwa animacji reakcji
     this.root.add(this.body);
@@ -113,7 +124,7 @@ export class Enemy {
     this.vel = new THREE.Vector3();
     this.level = 1;
     this.aggr = 2;
-    this.maxHp = 120;
+    this.maxHp = minion ? MINION_HP : 120;
     this.flash = 0;
     this.recoil = new THREE.Vector3();
     this.chestW = new THREE.Vector3();
@@ -162,7 +173,7 @@ export class Enemy {
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, 256, 40);
     ctx.fillStyle = '#ff3a4a'; ctx.fillRect(4, 4, 248 * Math.max(0, this.hp / this.maxHp), 32);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 24px system-ui, sans-serif';
-    ctx.fillText(`Rywal  poz. ${this.level}`, 10, 29);
+    ctx.fillText(this.minion ? 'Wojownik' : `Rywal  poz. ${this.level}`, 10, 29);
     tex.needsUpdate = true;
   }
 
@@ -308,7 +319,7 @@ export class Enemy {
   }
   // pozycja dłoni (środek) do ładowania fali
   handsCenter(out) { return this.body.localToWorld(out.set(0, 0.42, 0.42)); }
-  canCharge() { return this.hittable && (this.state === 'fly' || this.state === 'rush'); }
+  canCharge() { return !this.minion && this.hittable && (this.state === 'fly' || this.state === 'rush'); }
   startCharging() { this.state = 'charging'; this.timer = 0; this.attack = null; this.markMat.opacity = 0; }
   startStruggle() { this.state = 'struggle'; this.timer = 0; }
   endStruggle() { if (this.state === 'struggle' || this.state === 'charging') { this.state = 'fly'; this.wpT = 0; this.rushT = roll(this.A.rush); this.engageCD = 3; } }
@@ -365,7 +376,9 @@ export class Enemy {
     const speed = this.vel.length();
     const r = Math.hypot(this.pos.x, this.pos.z);
     if (r > ARENA_RADIUS) { this.pos.x *= ARENA_RADIUS / r; this.pos.z *= ARENA_RADIUS / r; this.vel.x *= -0.3; this.vel.z *= -0.3; }
-    if (this.pos.y - 0.3 < heightAt(this.pos.x, this.pos.z)) {
+    const g0 = heightAt(this.pos.x, this.pos.z);
+    if (g0 < -1e8 && this.minion) return false; // poza horyzontem / planety już nie ma
+    if (this.pos.y - 0.3 < g0) {
       _v2.copy(this.pos); _v2.y -= 0.3; _v3.y -= 0.3;
       const hitP = findSurface(_v3, _v2, _v1);
       this.slam(hitP, null, speed, ctx);
@@ -380,6 +393,7 @@ export class Enemy {
   }
   slam(point, normalOverride, speed, ctx) {
     let n;
+    const inV = this.minion && normalOverride ? this.vel.clone() : null;
     if (speed > 11) {
       const R = 1.3 + speed * 0.07;
       if (normalOverride) { n = _n.copy(normalOverride); wallDecal(point, n, R * 0.9); spawnDebris(point, R, n); }
@@ -393,6 +407,13 @@ export class Enemy {
       sfx.punch(0.3, point);
     }
     if (normalOverride) n.copy(normalOverride);
+    // na planecie rozpędzony wojownik przebija budynek i leci dalej, wolny odbija się od ściany
+    if (inV) {
+      if (speed > 11) this.vel.copy(inV).multiplyScalar(0.55);
+      else { this.vel.copy(n).multiplyScalar(3); this.pos.addScaledVector(n, 0.4); }
+      if (this.state !== 'ko') { this.state = 'falling'; this.timer = 0; }
+      return;
+    }
     this.vel.set(0, 0, 0);
     if (this.state === 'ko') { this.pos.copy(point).addScaledVector(n, 0.25); this.lieDown(); return; }
     if (n.y > 0.6) {
@@ -480,11 +501,12 @@ export class Enemy {
           this.limbs.right.fistT.set(-0.25, 0.5, 0.55);
           this.limbs.right.fist.getWorldPosition(_v2);
           _v1.copy(head).addScaledVector(UP, -0.2).sub(_v2).normalize();
-          ctx.fireBlast(_v2.clone(), _v1.clone());
+          ctx.fireBlast(_v2.clone(), _v1.clone(), this);
         }
         this.rushT -= dt;
-        if (this.rushT <= 0) { this.state = 'rush'; this.timer = 0; }
-        if (dist < 2.8 && this.engageCD <= 0) this.enterMelee(ctx);
+        // kilku wojowników: naraz szarżuje najwyżej jeden (ctx.mayRush)
+        if (this.rushT <= 0) { if (!ctx.mayRush || ctx.mayRush(this)) { this.state = 'rush'; this.timer = 0; } else this.rushT = rand(3, 7); }
+        if (dist < 2.8 && this.engageCD <= 0 && (!ctx.mayMelee || ctx.mayMelee(this))) this.enterMelee(ctx);
         break;
       }
       case 'rush': {
@@ -492,7 +514,7 @@ export class Enemy {
         this.vel.lerp(_v1, 1 - Math.exp(-dt * 3));
         this.moveFlying(dt);
         this.faceTowards(head, dt, 8);
-        if (dist < 2.6) this.enterMelee(ctx);
+        if (dist < 2.6) { if (!ctx.mayMelee || ctx.mayMelee(this)) this.enterMelee(ctx); else { this.state = 'fly'; this.rushT = roll(this.A.rush); } }
         if (this.timer > 6) { this.state = 'fly'; this.rushT = roll(this.A.rush); }
         break;
       }
@@ -529,8 +551,8 @@ export class Enemy {
         break;
       case 'ko':
         if (this.vel.lengthSq() > 0.01) this.ballistic(dt, 9.8, ctx);
-        if (this.timer > 3) {
-          boom(this.pos, 1.4, { color: 0xff4060, hot: 0xffd0d0, spark: 0xffc0c0 });
+        if (this.timer > (this.minion ? 1.8 : 3)) {
+          boom(this.pos, this.minion ? 0.9 : 1.4, { color: 0xff4060, hot: 0xffd0d0, spark: 0xffc0c0 });
           sfx.explode(this.pos, 1.4);
           this.root.visible = false;
           this.state = 'gone';
@@ -538,7 +560,7 @@ export class Enemy {
         }
         break;
       case 'gone':
-        if (this.timer > 3) { this.level++; this.maxHp = 120 + (this.level - 1) * 30; this.spawn(); }
+        if (this.timer > 3 && !this.minion) { this.level++; this.maxHp = 120 + (this.level - 1) * 30; this.spawn(); }
         break;
     }
     this.pose(dt, t, ctx);
@@ -559,6 +581,7 @@ export class Enemy {
   recover() { this.state = 'recover'; this.timer = 0; this.vel.set(0, 0, 0); this.reaction = null; }
 
   enterMelee(ctx) {
+    ctx.onEnterMelee && ctx.onEnterMelee(this);
     this.state = 'melee';
     this.timer = 0;
     this.meleeT = 0;
