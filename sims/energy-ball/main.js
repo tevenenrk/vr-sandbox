@@ -306,7 +306,7 @@ function hurtPlayer(dmg) {
   } else msg('Trafiony!', 0.8);
 }
 function resetRig() {
-  if (MODE === 'planet') START.set(0, Math.max(W.heightAt(0, 0), W.CENTER.y + W.R0) + 1, 0);
+  if (MODE === 'planet') START.set(0, Math.max(W.homeY(), W.CENTER.y + W.R0) + 1, 0);
   rig.position.copy(START);
   rig.rotation.set(0, 0, 0);
   FLY.speed = 0;
@@ -726,7 +726,8 @@ function aimGiant() {
   GA.dir.copy(F.fwd);
   GA.foe = null;
   const planetAim = MODE === 'planet' && W.isAlive();
-  const dist = rayGround(F.head, F.fwd, planetAim ? 330 : 125, GA.b);
+  const dist = rayGround(F.head, F.fwd, MODE === 'planet' ? 330 : 125, GA.b);
+  if (inSpace()) GA.n.copy(_n);
   GA.hit = dist > 0;
   if (!GA.hit && planetAim) {
     // promień przeszedł nad horyzontem, ale gracz patrzy w dół, poziomo albo ledwo w górę (do ok. 10°)
@@ -755,14 +756,14 @@ function aimGiant() {
       const away = Math.hypot(GA.b.x - F.head.x, GA.b.z - F.head.z), min = r + 2.5;
       if (away < min) { GA.b.addScaledVector(F.fwdFlat, min - away); const h = W.heightAt(GA.b.x, GA.b.z); if (h > -1e8) GA.b.y = h; }
     } else GA.c.lerpVectors(GA.a, GA.b, 0.5);
-    W.normalAt(GA.b.x, GA.b.z, GA.n);
+    if (!inSpace()) W.normalAt(GA.b.x, GA.b.z, GA.n);
   } else {
     GA.b.copy(GA.a).addScaledVector(GA.dir, 90); GA.c.lerpVectors(GA.a, GA.b, 0.5);
   }
 }
 const bez = (a, c, b, t, out) => out.copy(a).multiplyScalar((1 - t) * (1 - t)).addScaledVector(c, 2 * t * (1 - t)).addScaledVector(b, t * t);
 function showGiantAim(on) {
-  const full = on && MODE === 'planet' && K.giant.power >= 0.95;
+  const full = on && MODE === 'planet' && W.isAlive() && K.giant.power >= 0.95;
   gaLine.visible = on;
   gaRing.visible = on && GA.hit;
   if (!on) return;
@@ -790,7 +791,7 @@ function throwGiant() {
   const speed = (MODE === 'planet' ? 15 : 9) + P.form * 2;
   const p = { kind: 'giant', ball: b, beam: null, vel: GA.dir.clone().multiplyScalar(speed), speed, charge: b.power, age: 0, origin: b.group.position.clone(), prev: new THREE.Vector3() };
   // na planecie kula leci po narysowanym łuku i przyspiesza
-  if (GA.hit && MODE === 'planet') { p.path = { a: GA.a.clone(), c: GA.c.clone(), b: GA.b.clone(), t: 0 }; p.vel.subVectors(GA.c, GA.a).setLength(speed); }
+  if (GA.hit && MODE === 'planet' && W.isAlive()) { p.path = { a: GA.a.clone(), c: GA.c.clone(), b: GA.b.clone(), t: 0 }; p.vel.subVectors(GA.c, GA.a).setLength(speed); }
   projectiles.push(p);
   netShot(p);
   stats.shots++;
@@ -1092,6 +1093,27 @@ function updateCombat(dt) {
 // ---------------------------------------------------------------------------
 // Lot, obrót, powrót
 // ---------------------------------------------------------------------------
+const inSpace = () => MODE === 'planet' && W.inSpace();
+// odłamki są twarde: gracz ślizga się po nich (działa też, gdy skała sama na niego napłynie)
+function spaceCollide() {
+  if (!inSpace()) return;
+  for (let k = 0; k < 2; k++) {
+    computeHead();
+    let d = W.shardPush(F.head, 0.7, _n);
+    if (!d) d = W.shardPush(_v1.copy(F.head).addScaledVector(UP, -1.1), 0.45, _n);
+    if (!d) return;
+    rig.position.addScaledVector(_n, Math.min(d, 1.5));
+    if (FLY.speed > 25) { pulseAll(0.8, 120); sfx.punch(0.7, F.head); }
+    FLY.speed = Math.min(FLY.speed, 12);
+  }
+}
+// B / R: powrót na start; w kosmosie — nowa planeta z odłamków
+function goHome() {
+  if (enemy.state === 'melee') enemy.leaveMelee(ctx);
+  if (inSpace()) { if (W.rebuild()) { resetRig(); msg('Nowa planeta', 1.5); } return; }
+  resetRig();
+  msg('Powrót na start', 1);
+}
 function moveRig(dt) {
   const want = FLY.want;
   if (want) {
@@ -1128,7 +1150,7 @@ function moveRig(dt) {
     rig.position.add(step);
     const r = Math.hypot(rig.position.x, rig.position.z);
     if (r > W.ARENA_RADIUS - 3) { rig.position.x *= (W.ARENA_RADIUS - 3) / r; rig.position.z *= (W.ARENA_RADIUS - 3) / r; }
-    rig.position.y = Math.min(rig.position.y, W.MAX_Y);
+    if (!inSpace()) rig.position.y = Math.min(rig.position.y, W.MAX_Y); // między odłamkami lot bez granic
     camera.getWorldPosition(_v1);
     const g2 = W.heightAt(_v1.x, _v1.z);
     if (_v1.y < g2 + 0.4) rig.position.y += g2 + 0.4 - _v1.y;
@@ -1155,9 +1177,7 @@ function updateButtonsXR() {
     st.pStick = stick;
     if (st.handedness === 'right' && st.back && !st.pBack) {
       if (trainingSkip()) { st.pBack = st.back; continue; }
-      if (enemy.state === 'melee') enemy.leaveMelee(ctx);
-      resetRig();
-      msg('Powrót na start', 1);
+      goHome();
     }
   }
 }
@@ -1436,7 +1456,7 @@ const hud = (() => {
     g.fillStyle = '#10131c'; g.font = 'bold 24px system-ui, sans-serif'; g.fillText(label, 26, y + 26);
   }
   function draw() {
-    const key = `${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed + '|' + stats.kos : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${P.msgT > 0 ? P.msg : ''}`;
+    const key = `${inSpace() ? W.shardCount() : ''}${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed + '|' + stats.kos : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${P.msgT > 0 ? P.msg : ''}`;
     if (key === last) return;
     last = key;
     g.clearRect(0, 0, 512, 256);
@@ -1445,7 +1465,8 @@ const hud = (() => {
     bar(8, `ŻYCIE ${Math.round(P.hp)}`, P.hp / P.maxHp, '#58e07a');
     bar(44, P.exhausted ? 'STAMINA — ZMĘCZONY' : `STAMINA ${Math.round(P.sta)}`, P.sta / P.maxSta, P.exhausted ? '#ff8a5c' : '#5cc8ff');
     bar(80, P.ki >= 1 ? (P.form < 3 ? `KI PEŁNE → Y = poziom ${P.form + 1}` : 'KI PEŁNE') : `KI ${Math.round(P.ki * 100)}%`, P.ki, P.ki >= 1 ? '#fff07a' : '#ffd34d');
-    if (MODE === 'planet') {
+    if (inSpace()) bar(116, `KOSMOS   ODŁAMKI ${W.shardCount()}   B = planeta`, 1, '#b9a0ff');
+    else if (MODE === 'planet') {
       const ps = W.stats;
       bar(116, `MIASTA ${Math.round(ps.buildings / ps.buildings0 * 100)}%   LUDZIE ${ps.people}`, ps.buildings / ps.buildings0, '#7fd06a');
     } else bar(116, `RYWAL ${Math.max(0, Math.round(enemy.hp))}/${enemy.maxHp}`, enemy.hp / enemy.maxHp, '#ff4a5a');
@@ -1507,7 +1528,7 @@ function placeHud() {
     '(im mniej życia, tym szybciej)',
     'Pełne KI → Y = wyższy poziom, trzymaj Y = niższy',
     'Prawy przy czole + SPUST+CHWYT → teleport (KI)',
-    MODE === 'planet' ? 'B → powrót,  klik gałki: lewa wojownicy, prawa muzyka' : 'B → powrót,  gałki: obrót / klik: agresja, muzyka',
+    MODE === 'planet' ? 'B → powrót / nowa planeta,  gałki: wojownicy, muzyka' : 'B → powrót,  gałki: obrót / klik: agresja, muzyka',
   ]);
   tex.needsUpdate = true;
 }
@@ -1688,7 +1709,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyM' && !e.repeat) toggleMusic();
   if (e.code === 'Space') e.preventDefault();
   keys[e.code] = true;
-  if (e.code === 'KeyR' && !renderer.xr.isPresenting) { if (enemy.state === 'melee') enemy.leaveMelee(ctx); resetRig(); }
+  if (e.code === 'KeyR' && !renderer.xr.isPresenting) goHome();
 });
 window.addEventListener('keyup', (e) => { keys[e.code] = false; });
 window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
@@ -1773,6 +1794,7 @@ function updateTeleport(dt) {
     for (let s = 1; s <= TP.dist; s += 1.5) {
       _v2.copy(origin).addScaledVector(dir, s);
       if (_v2.y < W.heightAt(_v2.x, _v2.z)) { d = s; TP.ground = true; break; }
+      if (inSpace() && W.pillarHit(_v2, 1, _n)) { d = Math.max(1, s - 2.5); break; }
     }
     TP.point.copy(origin).addScaledVector(dir, d);
     const g = W.heightAt(TP.point.x, TP.point.z);
@@ -1780,7 +1802,7 @@ function updateTeleport(dt) {
     const r = Math.hypot(TP.point.x, TP.point.z);
     if (r > W.ARENA_RADIUS - 4) { TP.point.x *= (W.ARENA_RADIUS - 4) / r; TP.point.z *= (W.ARENA_RADIUS - 4) / r; }
     setLine(tpLineGeo, origin, TP.point);
-    _v3.copy(TP.point); _v3.y = g;
+    _v3.copy(TP.point); if (g > -1e8) _v3.y = g;
     setLine(tpDropGeo, TP.point, _v3);
     tpRing.position.copy(TP.ground ? TP.point : _v3).y += 0.06;
     tpRing.scale.setScalar(1 + Math.sin(clock.elapsedTime * 8) * 0.08);
@@ -2249,8 +2271,12 @@ function placeMinion(e, first, keepHp = false) {
   const hp = e.hp;
   const a = Math.atan2(F.fwdFlat.x, F.fwdFlat.z) + rand(-1.3, 1.3), d = first ? rand(28, 45) : rand(45, 65);
   e.spawn(true);
-  e.pos.set(F.head.x + Math.sin(a) * d, 0, F.head.z + Math.cos(a) * d);
-  e.pos.y = Math.max(W.heightAt(e.pos.x, e.pos.z) + rand(6, 14), F.head.y + rand(-4, 6));
+  for (let k = 0; k < 8; k++) {
+    const b = a + k * 0.7;
+    e.pos.set(F.head.x + Math.sin(b) * d, 0, F.head.z + Math.cos(b) * d);
+    e.pos.y = Math.max(W.heightAt(e.pos.x, e.pos.z) + rand(6, 14), F.head.y + rand(-4, 6));
+    if (!W.pillarHit(e.pos, 1.5)) break;    // nie w środku budynku ani skały
+  }
   if (keepHp) { e.hp = hp; e.drawHp(); }
   e.engageCD = 4; e.wpT = 0;
   teleportFlash(e.pos);
@@ -2292,16 +2318,19 @@ if (MODE === 'planet') {
 function updateMinions(dt, t) {
   MN.rushCD -= dt;
   const alive = W.isAlive();
+  if (alive) MN.swept = false;
+  const sweep = !alive && !MN.swept;       // tylko w chwili wybuchu
+  if (sweep) MN.swept = true;
   for (const e of foes) {
     if (e.state === 'gone') {
       e.root.visible = false;
-      if (!alive || CS.active) continue;
+      if (!(alive || W.spaceReady()) || CS.active) continue;
       e.wait -= dt;
       if (e.wait <= 0) { placeMinion(e, e.fresh); e.fresh = false; }
       continue;
     }
     // planeta wybuchła: fala zmiata wojowników
-    if (!alive && e.state !== 'ko') {
+    if (sweep && e.state !== 'ko') {
       _v1.subVectors(e.pos, F.head).setY(0).normalize().multiplyScalar(30).addScaledVector(UP, 14);
       const dir = _v1.clone();
       if (e.state === 'melee') ctx.meleeEnd();
@@ -2340,7 +2369,7 @@ function recenterWorld() {
   }
   for (const s of eShots) { rot(s.ball.group.position); s.vel.applyQuaternion(q); }
   for (const e of foes) {
-    rot(e.pos); rot(e.wp); e.vel.applyQuaternion(q);
+    rot(e.pos); rot(e.wp); rot(e.lastPos); e.vel.applyQuaternion(q);
     if (e.pendingLaunch) e.pendingLaunch.v.applyQuaternion(q);
     if (e.wallN) e.wallN.applyQuaternion(q);
     if (e.state !== 'fly' && e.state !== 'rush' && e.state !== 'melee') e.root.quaternion.premultiply(q);
@@ -2455,7 +2484,7 @@ function frame() {
   updateKi(dt);
   updateCombat(dt);
   moveRig(dt);
-  if (MODE === 'planet') recenterWorld();
+  if (MODE === 'planet') { spaceCollide(); recenterWorld(); }
   if (xr) updateButtonsXR();
   updateLevelButton(realDt);
   updateTraining(realDt);

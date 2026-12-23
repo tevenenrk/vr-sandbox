@@ -206,7 +206,7 @@ function updateBodies(dt) {
     if (b.rest && b.life > 1) continue;
     if (!b.rest) {
       _up.copy(b.p).normalize();
-      b.v.addScaledVector(_up, -G * dt);
+      if (alive) b.v.addScaledVector(_up, -G * dt); // po wybuchu planety nic nie ciągnie do środka
       b.p.addScaledVector(b.v, dt);
       const w = b.w.length();
       if (w > 0.01) b.q.premultiply(_q.setFromAxisAngle(_a.copy(b.w).divideScalar(w), w * dt));
@@ -668,6 +668,7 @@ export function initCity(o) {
   for (const m of meshes) planet.add(m);
 }
 export function setCityVisible(v) { for (const m of [houses, roofs, floors, rubble, rocks]) m.visible = v; if (!v) for (const w of waveMeshes) { w.used = false; w.m.visible = false; } }
+export function setRocksVisible(v) { rocks.visible = v; }
 export function updateCity(dt) {
   updateWaves(dt);
   updateGroups(dt);

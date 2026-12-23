@@ -43,6 +43,20 @@ const ZONES = ['high', 'left', 'right', 'low'];
 const ZONE_NAMES = { high: 'z góry', left: 'z lewej', right: 'z prawej', low: 'dołem' };
 
 // reakcje na trafienie: przesunięcie i obrót ciała (w układzie rywala, przód = +Z do gracza)
+// sprężyna: ręce i nogi ruszają z bezwładnością i lekko przelatują cel, zamiast sunąć jednostajnie
+const _sa = new THREE.Vector3();
+function spring(x, v, target, dt, k = 150, c = 17) {
+  const n = dt > 0.02 ? 3 : 1, h = dt / n;
+  for (let i = 0; i < n; i++) { v.addScaledVector(_sa.subVectors(target, x).multiplyScalar(k).addScaledVector(v, -c), h); x.addScaledVector(v, h); }
+}
+const _lv = new THREE.Vector3(), _o = new THREE.Vector3(), _hq = new THREE.Quaternion(), _hq2 = new THREE.Quaternion(), _hv = new THREE.Vector3(), _hv2 = new THREE.Vector3();
+// dołóż obrót (w świecie) do kości
+function turnBone(bone, q) {
+  bone.getWorldQuaternion(_hq2).premultiply(q);
+  bone.parent.getWorldQuaternion(_q).invert();
+  bone.quaternion.copy(_q.multiply(_hq2));
+  bone.updateMatrixWorld(true);
+}
 const REACTIONS = {
   head_back: { rx: -0.45, py: 0.05, pz: -0.18 },
   uppercut: { rx: -0.8, py: 0.35, pz: -0.1 },
@@ -97,6 +111,7 @@ export class Enemy {
         fist: makeJoint(this.armor, 0.055),
         thigh: makeLimb(this.suit, 0.07), knee: makeJoint(this.armor, 0.065), shin: makeLimb(this.suit, 0.055),
         boot: makeJoint(this.armor, 0.07),
+        fistV: new THREE.Vector3(), footV: new THREE.Vector3(), from: new THREE.Vector3(),
         fistT: new THREE.Vector3(s * 0.17, 0.45, 0.3), footT: new THREE.Vector3(s * 0.12, -0.78, -0.1),
       };
       B.add(L.upper, L.elbow, L.fore, L.fist, L.thigh, L.knee, L.shin, L.boot);
@@ -121,6 +136,12 @@ export class Enemy {
     scene.add(this.marker);
 
     this.pos = this.root.position;
+    // ruch ciała: prędkość zmierzona z pozycji, przechył, skręt tułowia, spojrzenie
+    this.lastPos = new THREE.Vector3(); this.mv = new THREE.Vector3(); this.lag = new THREE.Vector3();
+    this.spine = new THREE.Vector3(); this.phase = Math.random() * 6.28; this.arc = 0; this.blastW = 0; this.blastR = 0; this.toe = 0; this.look = 0;
+    this.palmMat = new THREE.SpriteMaterial({ map: glowTex, color: 0xff5040, blending: THREE.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false });
+    this.palm = new THREE.Sprite(this.palmMat);
+    this.body.add(this.palm);
     this.vel = new THREE.Vector3();
     this.level = 1;
     this.aggr = 2;
@@ -142,7 +163,7 @@ export class Enemy {
     this.state = 'fly';
     this.timer = 0;
     this.vel.set(0, 0, 0);
-    this.wp = new THREE.Vector3();
+    this.wp = new THREE.Vector3(); this.blastW = this.blastR = 0;
     this.wpT = 0;
     this.blastT = roll(this.A.blast);
     this.rushT = roll(this.A.rush);
@@ -222,17 +243,38 @@ export class Enemy {
     this.rig = null;
     for (const p of this.primParts) p.visible = true;
   }
-  applyRig() {
+  applyRig(ctx) {
     const { bones, rest } = this.rig;
     for (const [b, q] of rest) b.quaternion.copy(q);
     this.root.updateMatrixWorld(true);
     this.body.getWorldQuaternion(_q2);
+    // skręt i pochylenie tułowia rozłożone na kręgosłup (barki idą za ciosem)
+    const sp = this.spine;
+    if (Math.abs(sp.x) + Math.abs(sp.y) + Math.abs(sp.z) > 0.01) {
+      _hq.setFromEuler(_e.set(sp.x / 2, sp.y / 2, sp.z / 2)); _hq.premultiply(_q2).multiply(_hq2.copy(_q2).invert());
+      const q = _hq.clone();
+      for (const n of ['Spine', 'Spine2']) if (bones[n]) turnBone(bones[n], q);
+    }
     for (const side of ['left', 'right']) {
       const L = this.limbs[side], P = side === 'left' ? 'Left' : 'Right';
       const tgt = this.body.localToWorld(_v1.copy(L.fistT));
       twoBone(bones[P + 'Arm'], bones[P + 'ForeArm'], bones[P + 'Hand'], tgt, _n.set(L.s * 0.6, -1, -0.5).applyQuaternion(_q2));
       const ft = this.body.localToWorld(_v1.copy(L.footT));
-      twoBone(bones[P + 'UpLeg'], bones[P + 'Leg'], bones[P + 'Foot'], ft, _n.set(0, 0.2, 1).applyQuaternion(_q2));
+      twoBone(bones[P + 'UpLeg'], bones[P + 'Leg'], bones[P + 'Foot'], ft, _n.set(L.s * 0.12, 0.2, 1).applyQuaternion(_q2));
+      // w locie palce stóp obciągnięte
+      if (this.toe > 0.02) turnBone(bones[P + 'Foot'], _hq.setFromAxisAngle(_hv.set(1, 0, 0).applyQuaternion(_q2), this.toe));
+    }
+    // głowa patrzy na gracza (także gdy ciało jest pochylone w szarży)
+    if (this.look > 0.02 && ctx && ctx.head) {
+      _hv.set(0, 0, 1).applyQuaternion(_q2).applyQuaternion(_hq.identity());
+      bones.Head.getWorldPosition(_hv2); _hv2.subVectors(ctx.head, _hv2).normalize();
+      const ang = Math.min(1.25, _hv.angleTo(_hv2)) * this.look;
+      _hv.cross(_hv2);
+      if (_hv.lengthSq() > 1e-6) {
+        _hv.normalize();
+        if (bones.Neck) turnBone(bones.Neck, _hq.setFromAxisAngle(_hv, ang * 0.4));
+        turnBone(bones.Head, _hq.setFromAxisAngle(_hv, ang * 0.6));
+      }
     }
   }
 
@@ -252,6 +294,7 @@ export class Enemy {
       const g = heightAt(x, z);
       this.wp.set(x, Math.max(g + 2.5, head.y + rand(-1, 6)), z);
       this.wpT = rand(2.5, 4.5);
+      this.arc = rand(-0.7, 0.7);
       return;
     }
     this.wp.set(head.x, head.y + 3, head.z);
@@ -371,7 +414,8 @@ export class Enemy {
   // --- fizyka lotu balistycznego i zderzenia ------------------------------------
   ballistic(dt, gravity, ctx) {
     _v3.copy(this.pos);
-    this.vel.y -= gravity * dt;
+    const space = world.inSpace && world.inSpace();
+    if (space) this.vel.multiplyScalar(Math.pow(0.4, dt)); else this.vel.y -= gravity * dt; // w kosmosie nie ma dokąd spadać
     this.pos.addScaledVector(this.vel, dt);
     const speed = this.vel.length();
     const r = Math.hypot(this.pos.x, this.pos.z);
@@ -476,6 +520,8 @@ export class Enemy {
     this.timer += dt;
     this.engageCD -= dt;
     this.guardT = Math.max(0, this.guardT - dt);
+    this.blastR = Math.max(0, this.blastR - dt);
+    if (this.state !== 'fly' && this.blastW > 0) { this.blastW = 0; this.blastT = roll(this.A.blast); }
     this.flash = Math.max(0, this.flash - dt * 4);
     this.recoil.multiplyScalar(Math.pow(0.18, dt)); // odrzut powoli wygasa → rywal wraca do zwarcia
     const head = ctx.head;
@@ -490,18 +536,28 @@ export class Enemy {
     switch (this.state) {
       case 'fly': {
         this.wpT -= dt;
-        if (this.wpT <= 0 || this.pos.distanceTo(this.wp) < 2) this.pickWaypoint(head);
-        _v1.subVectors(this.wp, this.pos).normalize().multiplyScalar(8 + lvl);
-        this.vel.lerp(_v1, 1 - Math.exp(-dt * 1.5));
+        const far = this.pos.distanceTo(this.wp);
+        if (this.wpT <= 0) this.pickWaypoint(head);
+        else if (far < 2 && this.wpT > 1.2) this.wpT = rand(0.4, 1.2);       // dolot: chwila zawisu
+        // przelot łukiem z rozpędem i wyhamowaniem przed celem
+        _v1.subVectors(this.wp, this.pos);
+        _v2.crossVectors(UP, _v1).multiplyScalar(this.arc * clamp(far / 14, 0, 1));
+        _v1.add(_v2).normalize().multiplyScalar(Math.min(9 + lvl, far * 1.7));
+        this.vel.lerp(_v1, 1 - Math.exp(-dt * 2.4));
         this.moveFlying(dt);
         this.faceTowards(head, dt, 4);
         this.blastT -= dt;
-        if (this.blastT <= 0 && dist > 6 && dist < 45) {
-          this.blastT = roll(this.A.blast) / (1 + lvl * 0.08);
-          this.limbs.right.fistT.set(-0.25, 0.5, 0.55);
-          this.limbs.right.fist.getWorldPosition(_v2);
-          _v1.copy(head).addScaledVector(UP, -0.2).sub(_v2).normalize();
-          ctx.fireBlast(_v2.clone(), _v1.clone(), this);
+        // strzał: najpierw wyciąga rękę i zbiera energię, dopiero potem odpala
+        if (this.blastT <= 0 && dist > 6 && dist < 45 && this.blastW <= 0) { this.blastT = 1e3; this.blastW = 0.5; }
+        if (this.blastW > 0) {
+          this.blastW -= dt;
+          if (this.blastW <= 0) {
+            this.blastT = roll(this.A.blast) / (1 + lvl * 0.08);
+            this.blastR = 0.35;
+            this.limbs.right.fist.getWorldPosition(_v2);
+            _v1.copy(head).addScaledVector(UP, -0.2).sub(_v2).normalize();
+            ctx.fireBlast(_v2.clone(), _v1.clone(), this);
+          }
         }
         this.rushT -= dt;
         // kilku wojowników: naraz szarżuje najwyżej jeden (ctx.mayRush)
@@ -530,12 +586,13 @@ export class Enemy {
       case 'falling':
         this.root.rotateOnAxis(_v1.copy(this.spin).normalize(), this.spin.length() * dt);
         this.ballistic(dt, 9.8, ctx);
+        if (this.state === 'falling' && this.timer > 1.6 && world.inSpace && world.inSpace()) this.recover();
         break;
       case 'launched':
         this.root.rotateOnAxis(_v1.copy(this.spin).normalize(), this.spin.length() * dt);
         this.vel.multiplyScalar(Math.pow(0.85, dt));
         this.ballistic(dt, this.timer > 0.35 ? 6 : 0, ctx);
-        if (this.timer > 6 && this.state === 'launched') this.recover();
+        if (this.timer > (world.inSpace && world.inSpace() ? 2.6 : 6) && this.state === 'launched') this.recover();
         break;
       case 'down':
         if (this.timer > 2.2) this.recover();
@@ -575,7 +632,7 @@ export class Enemy {
     const r = Math.hypot(this.pos.x, this.pos.z);
     if (r > ARENA_RADIUS - 4) { this.pos.x *= (ARENA_RADIUS - 4) / r; this.pos.z *= (ARENA_RADIUS - 4) / r; }
     if (pillarHit(this.pos, 0.6, _n)) this.pos.addScaledVector(_n, 0.3);
-    this.pos.y = Math.min(this.pos.y, 80);
+    if (!(world.inSpace && world.inSpace())) this.pos.y = Math.min(this.pos.y, 80);
   }
 
   recover() { this.state = 'recover'; this.timer = 0; this.vel.set(0, 0, 0); this.reaction = null; }
@@ -686,10 +743,46 @@ export class Enemy {
       if (k >= 1) this.reaction = null;
       else { R = REACTIONS[r.type]; amp = r.amp * (k < 0.15 ? k / 0.15 : Math.pow(1 - (k - 0.15) / 0.85, 1.5)); }
     }
-    const tgt = _e.set(R ? (R.rx || 0) * amp : 0, R ? (R.ry || 0) * amp : 0, R ? (R.rz || 0) * amp : 0);
+    // prędkość w układzie ciała: przechył w stronę lotu, kończyny zostają z tyłu
+    const live = !this.remote;
+    _lv.subVectors(this.pos, this.lastPos).divideScalar(Math.max(dt, 1e-3)).clampLength(0, 45);
+    this.lastPos.copy(this.pos);
+    _lv.applyQuaternion(_q2.copy(this.root.quaternion).invert());
+    this.lag.subVectors(_lv, this.mv).clampLength(0, 12);
+    this.mv.lerp(_lv, 1 - Math.exp(-dt * 7));
+    const mv = this.mv, ph = this.phase, A = this.attack;
+    let lx = 0, ly = 0, lz = 0, by = 0, sx = 0, sy = 0, sz = 0, toe = 0, look = 0;
+    if (live) {
+      if (st === 'fly') {
+        lx = clamp(mv.z * 0.055, -0.4, 0.75); lz = clamp(-mv.x * 0.055, -0.55, 0.55); ly = clamp(mv.x * 0.03, -0.35, 0.35);
+        by = Math.sin(t * 1.7 + ph) * 0.05; toe = 0.6; look = 1;
+        sx = Math.sin(t * 1.7 + ph + 0.8) * 0.03 - lx * 0.3;
+        if (this.blastW > 0) { sy = 0.5; sx -= 0.05; } else if (this.blastR > 0) { sy = -0.45 * this.blastR / 0.35; sx = -0.15 * this.blastR / 0.35; }
+      } else if (st === 'rush') {
+        const k = Math.min(1, this.timer * 2.5);
+        lx = 1.12 * k; lz = clamp(-mv.x * 0.04, -0.5, 0.5); sx = -0.2 * k; sy = -0.3 * k; toe = 0.8; look = 1;
+      } else if (st === 'melee') {
+        by = -0.03 + Math.abs(Math.sin(t * 4.2 + ph)) * 0.035; look = 1;
+        lz = clamp(-mv.x * 0.1, -0.2, 0.2); lx = 0.08 + clamp(mv.z * 0.06, -0.2, 0.25); sy = 0.22 + Math.sin(t * 2.1 + ph) * 0.05; sx = 0.1;
+        if (A) {
+          // zamach skręca barki do tyłu, uderzenie wyrzuca je do przodu
+          const k = A.t / A.dur, h = this.limbs[A.hand].s;
+          const tw = k < 0.8 ? 0.55 * Math.min(1, k * 2) : k < 1 ? 0.55 - 1.2 * Math.pow((k - 0.8) / 0.2, 2) : -0.65 * Math.max(0, 1 - (A.t - A.dur) / 0.26);
+          if (A.zone === 'low') { lx = -0.22 * Math.min(1, k * 1.5); sy = -h * tw * 0.6; } else { sy = h * tw; if (k >= 0.8) lx += 0.14; }
+          if (A.zone === 'high') sx += k < 0.8 ? -0.2 : 0.3;
+        }
+      } else if (st === 'charging' || st === 'struggle') { lx = st === 'struggle' ? 0.22 : 0.05; sx = 0.12; look = 1; by = Math.sin(t * 24) * 0.004; }
+      else if (st === 'recover') { const k = clamp(this.timer / 1.2, 0, 1); lx = 0.55 * (1 - k); sx = 0.45 * (1 - k); look = k; }
+      else if (st === 'launched' || st === 'falling') { sx = -0.35; }
+      else if (st === 'embedded') { sx = 0.3; }
+    }
+    const se = 1 - Math.exp(-dt * (A && A.t > A.dur * 0.78 ? 30 : 9));
+    this.spine.x += (sx - this.spine.x) * se; this.spine.y += (sy - this.spine.y) * se; this.spine.z += (sz - this.spine.z) * se;
+    this.toe += (toe - this.toe) * lerpK; this.look += ((R ? 0.2 : look) - this.look) * lerpK;
+    const tgt = _e.set(lx + (R ? (R.rx || 0) * amp : 0), ly + (R ? (R.ry || 0) * amp : 0), lz + (R ? (R.rz || 0) * amp : 0));
     _q.setFromEuler(tgt);
-    this.body.quaternion.slerp(_q, R ? 0.6 : lerpK);
-    _v3.set(R ? (R.px || 0) * amp : 0, R ? (R.py || 0) * amp : 0, R ? (R.pz || 0) * amp : 0);
+    this.body.quaternion.slerp(_q, R ? 0.6 : 1 - Math.exp(-dt * 8));
+    _v3.set(R ? (R.px || 0) * amp : 0, by + (R ? (R.py || 0) * amp : 0), R ? (R.pz || 0) * amp : 0);
     this.body.position.lerp(_v3, R ? 0.6 : lerpK);
     this.head.rotation.x = R ? (R.rx || 0) * amp * 0.6 : this.head.rotation.x * (1 - lerpK);
 
@@ -707,35 +800,57 @@ export class Enemy {
       } else if (st === 'embedded' || st === 'down' || st === 'ko') {
         fist.set(s * 0.6, 0.55, -0.05); foot.set(s * 0.35, -0.7, 0);
       } else if (st === 'launched' || st === 'falling') {
-        fist.set(s * 0.45, 0.75, -0.1); foot.set(s * 0.25, -0.7, -0.2);
+        // bezwładne ciało: ręce i nogi ciągną się za ruchem i trzepoczą
+        _o.copy(this.vel).negate().normalize().applyQuaternion(_q.copy(this.root.quaternion).multiply(this.body.quaternion).invert());
+        const w = t * 13 + s * 1.7 + ph;
+        fist.set(s * 0.3, 0.5, 0).addScaledVector(_o, 0.42).add(_v3.set(Math.sin(w) * 0.12 + s * 0.12, Math.cos(w * 0.8) * 0.12, Math.sin(w * 1.2) * 0.12));
+        foot.set(s * 0.15, -0.28, 0).addScaledVector(_o, 0.48).add(_v3.set(Math.sin(w * 0.7) * 0.1 + s * 0.08, 0, Math.cos(w) * 0.16));
+      } else if (st === 'recover') {
+        const k = clamp(this.timer / 1.2, 0, 1);
+        fist.set(s * (0.2 + 0.05 * k), -0.05 + 0.2 * k, 0.32 - 0.16 * k); foot.set(s * 0.13, -0.42 - 0.3 * k, 0.12 - 0.2 * k);
+      } else if (st === 'rush') {
+        // lot ciosem do przodu: prawa pięść prowadzi, lewa przy biodrze, nogi wyciągnięte
+        if (s < 0) fist.set(-0.1, 1.0, 0.18); else fist.set(0.3, 0.06, -0.02);
+        foot.set(s * 0.08, s > 0 ? -0.84 : -0.7, -0.06 - (s < 0 ? 0.14 : 0) + Math.sin(t * 9 + s) * 0.03);
       } else if (st === 'charging') {
         fist.set(s * 0.07, 0.4 + Math.sin(t * 20) * 0.01, 0.38); foot.set(s * 0.16, -0.78, 0.0);
       } else if (st === 'struggle') {
         fist.set(s * 0.06, 0.45, 0.6); foot.set(s * 0.2, -0.75, -0.15);
       } else if (st === 'melee') {
-        fist.set(s * 0.17, 0.48 + Math.sin(t * 5 + s) * 0.03, 0.3);
-        foot.set(s * 0.13, -0.78, 0.05);
+        // garda i postawa bokiem: lewa noga z przodu, drobne kroki przy krążeniu
+        const step = Math.sin(t * 7 + (s > 0 ? 0 : Math.PI)) * clamp(Math.abs(mv.x) * 0.2, 0, 0.12);
+        fist.set(s * 0.15, (s > 0 ? 0.5 : 0.44) + Math.sin(t * 4.2 + s + ph) * 0.025, s > 0 ? 0.36 : 0.24);
+        foot.set(s * 0.15 + step * Math.sign(mv.x || 1), -0.78 + Math.max(0, step) * 0.6, s > 0 ? 0.2 : -0.2);
         if (this.guardT > 0) fist.set(-s * 0.04, 0.62, 0.3); // garda: skrzyżowane ręce
         if (R && R.arms) fist.set(s * 0.25, 0.15, 0.15);
         if (R && R.knees) foot.y += R.knees * amp;
-        const A = this.attack;
         if (A && A.hand === side) {
-          const k = A.t / A.dur;
-          if (k < 1) {
-            const wind = A.zone === 'high' ? _v3.set(s * 0.25, 0.85, -0.15) : A.zone === 'low' ? _v3.set(s * 0.3, 0.15, -0.15) : _v3.set(s * 0.4, 0.5, -0.2);
-            fist.lerp(wind, Math.min(1, k * 1.6));
-          } else {
-            this.root.worldToLocal(this.attackPoint(A.zone, ctx, _v3));
-            fist.copy(_v3).clampLength(0, 1.4);
-            fist.y = clamp(fist.y, -0.2, 1.0);
-            snap = true;
+          const k = A.t / A.dur, kick = A.zone === 'low', lim = kick ? foot : fist, cur = kick ? L.footT : L.fistT;
+          const wind = kick ? _v3.set(s * 0.16, -0.2, 0.16) : A.zone === 'high' ? _v3.set(s * 0.25, 0.9, -0.12) : _v3.set(s * 0.46, 0.5, -0.2);
+          if (k < 0.8) { lim.lerp(wind, 1 - Math.pow(1 - Math.min(1, k * 1.7), 2)); L.from.copy(cur); }
+          else {
+            // uderzenie przyspiesza do samego trafienia, chwilę trzyma i wraca
+            const tg = this.body.worldToLocal(this.attackPoint(A.zone, ctx, _o));
+            if (kick) { tg.clampLength(0, 1.05); tg.y = clamp(tg.y, -0.6, 0.35); } else { tg.clampLength(0, 1.4); tg.y = clamp(tg.y, -0.2, 1.05); }
+            if (k < 1) { const e = Math.pow((k - 0.8) / 0.2, 2.2); lim.lerpVectors(L.from, tg, e); if (A.zone === 'left' || A.zone === 'right') lim.x += s * 0.22 * Math.sin(e * Math.PI); }
+            else { const b = clamp((A.t - A.dur - 0.07) / 0.2, 0, 1); lim.lerpVectors(tg, _v3.copy(lim), b * b); }
+            cur.copy(lim); (kick ? L.footV : L.fistV).set(0, 0, 0);
           }
         }
       } else {
-        fist.set(s * 0.22, 0.25, 0.12); foot.set(s * 0.12, -0.75, -0.25);
+        // zawis i przelot: jedna noga podkurczona, ręce luźno, wszystko zostaje lekko w tyle za ruchem
+        const b = Math.sin(t * 1.7 + ph + s * 0.6);
+        fist.set(s * 0.29, 0.1 + b * 0.025, 0.14); foot.set(s * 0.11, s > 0 ? -0.79 : -0.6, (s > 0 ? -0.1 : -0.02) + b * 0.03);
+        _o.copy(mv).multiplyScalar(-0.022).addScaledVector(this.lag, -0.012).clampLength(0, 0.3);
+        fist.add(_o); foot.addScaledVector(_o, 1.3); foot.y = Math.max(foot.y, -0.84);
+        if (s < 0 && this.blastW > 0) fist.set(-0.12, 0.56, 0.56 - 0.12 * Math.sin(Math.min(1, this.blastW / 0.5) * Math.PI));
+        else if (s < 0 && this.blastR > 0) fist.set(-0.14, 0.56 + this.blastR * 0.3, 0.6 - this.blastR * 0.8);
+        else if (s > 0 && this.blastW > 0) fist.set(0.3, 0.2, -0.05);
       }
-      L.fistT.lerp(fist, snap ? 1 : lerpK);
-      L.footT.lerp(foot, snap && this.remote ? 1 : lerpK);
+      if (snap) { L.fistT.copy(fist); L.footT.copy(foot); } else {
+        spring(L.fistT, L.fistV, fist, dt, st === 'melee' ? 260 : 130, st === 'melee' ? 24 : 16);
+        spring(L.footT, L.footV, foot, dt, st === 'melee' ? 220 : 90, st === 'melee' ? 22 : 13);
+      }
       const S = _v3.set(s * 0.24, 0.5, 0);
       const E = solveIK(S, L.fistT, 0.28, 0.27, _n.set(s * 0.6, -1, -0.5), new THREE.Vector3());
       setLimb(L.upper, S, E); L.elbow.position.copy(E); setLimb(L.fore, E, L.fistT); L.fist.position.copy(L.fistT);
@@ -743,6 +858,10 @@ export class Enemy {
       const K = solveIK(H, L.footT, 0.42, 0.42, _n.set(0, 0.2, 1), new THREE.Vector3());
       setLimb(L.thigh, H, K); L.knee.position.copy(K); setLimb(L.shin, K, L.footT); L.boot.position.copy(L.footT);
     }
+    // energia zbierana w dłoni przed strzałem
+    const pw = this.blastW > 0 ? 1 - this.blastW / 0.5 : 0;
+    this.palmMat.opacity = pw; this.palm.visible = pw > 0.01;
+    if (pw) { this.palm.position.copy(this.limbs.right.fistT); this.palm.scale.setScalar(0.12 + pw * 0.4); }
     const flying = st === 'fly' || st === 'rush';
     this.auraMat.opacity = Math.min(1, (flying ? 0.35 + (st === 'rush' ? 0.3 : 0) : st === 'melee' ? 0.25 : 0.1) + this.form * 0.15 + this.powerup * 0.6);
     const as = (1 + this.form * 0.25 + this.powerup * (1.2 + Math.sin(t * 25) * 0.15));
@@ -757,7 +876,7 @@ export class Enemy {
  if (this.remote) this.auraMat.opacity = Math.min(1, 0.15 + this.remote.aura * 0.6 + this.form * 0.15);
     this.hpSprite.visible = this.root.visible && st !== 'gone' && st !== 'melee';
     this.root.updateMatrixWorld();
-    if (this.rig && this.root.visible) this.applyRig();
+    if (this.rig && this.root.visible) this.applyRig(ctx);
     this.chest(this.chestW);
     if (this.rig) this.rig.bones.Head.getWorldPosition(this.headW).addScaledVector(UP, 0.06);
     else this.headW.set(0, 0.72, 0).applyMatrix4(this.body.matrixWorld);

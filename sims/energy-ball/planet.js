@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { mergeVertices, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import * as city from './city.js';
-import { initShatter, startShatter, updateShatter, fadeShatter, endShatter, shatterState, T_CRACK } from './shatter.js';
+import { initShatter, startShatter, updateShatter, endShatter, shatterState, T_CRACK, T_GATHER, shardAt, blastShards, shardsLeft, startGather, NPLATES } from './shatter.js';
 import { scene, rand, clamp, smooth, glowTex } from './core.js';
 import { boom } from './fx.js';
 import { sfx } from './audio.js';
@@ -196,7 +196,7 @@ planet.add(atmo);
   sun.position.copy(sunDir).multiplyScalar(2400); sun.scale.setScalar(420);
   env.add(sun);
   const dl = new THREE.DirectionalLight(0xfff4e0, 2.6); dl.position.copy(sunDir).multiplyScalar(100);
-  env.add(dl);
+  env.add(dl, dl.target);
   env.add(new THREE.HemisphereLight(0xa8c4ff, 0x3a3630, 1.25));
   env.add(new THREE.AmbientLight(0x6a6c78, 0.9));
 }
@@ -216,11 +216,71 @@ const trunkGeo = new THREE.CylinderGeometry(0.18, 0.25, 1.4, 6).translate(0, 0.7
 const crownGeo = new THREE.ConeGeometry(1.3, 3.6, 7).translate(0, 3.0, 0);
 const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x6b4a2e }), MAXT);
 const crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }), MAXT);
-const personGeo = mergeGeometries([
-  new THREE.CapsuleGeometry(0.21, 0.85, 3, 8).translate(0, 0.66, 0),
-  new THREE.SphereGeometry(0.17, 10, 8).translate(0, 1.43, 0),
-]);
-const people = new THREE.InstancedMesh(personGeo, new THREE.MeshLambertMaterial({ color: 0xffffff }), MAXP);
+// człowiek: jedna geometria z oznaczonymi kończynami — chód, bieg i machanie liczy shader,
+// więc cały tłum to nadal jedno wywołanie rysowania
+const personGeo = (() => {
+  const part = (g, limb, col, cloth) => {
+    g.deleteAttribute('uv');
+    const n = g.attributes.position.count, c = new THREE.Color(col), C = new Float32Array(n * 3), L = new Float32Array(n * 2);
+    for (let i = 0; i < n; i++) { C[i * 3] = c.r; C[i * 3 + 1] = c.g; C[i * 3 + 2] = c.b; L[i * 2] = limb; L[i * 2 + 1] = cloth; }
+    g.setAttribute('color', new THREE.BufferAttribute(C, 3)); g.setAttribute('aLimb', new THREE.BufferAttribute(L, 2));
+    return g.index ? g.toNonIndexed() : g;
+  };
+  const SKIN = 0xd9a578, HAIR = 0x3a2618, PANTS = 0x39414f, SHOE = 0x22242a;
+  const tube = (r0, r1, len, x, top) => new THREE.CylinderGeometry(r0, r1, len, 7, 4).translate(x, top - len / 2, 0);
+  const list = [
+    part(new THREE.CylinderGeometry(0.19, 0.15, 0.5, 9, 1).scale(1, 1, 0.62).translate(0, 1.13, 0), 0, 0xffffff, 1),
+    part(new THREE.SphereGeometry(0.19, 9, 5, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.35, 0.62).translate(0, 1.38, 0), 0, 0xffffff, 1),
+    part(new THREE.CylinderGeometry(0.155, 0.16, 0.16, 9).scale(1, 1, 0.68).translate(0, 0.86, 0), 0, PANTS, 0),
+    part(new THREE.CylinderGeometry(0.05, 0.06, 0.12, 7).translate(0, 1.47, 0), 0, SKIN, 0),
+    part(new THREE.SphereGeometry(0.115, 10, 8).scale(0.92, 1.12, 1).translate(0, 1.61, 0), 0, SKIN, 0),
+    part(new THREE.SphereGeometry(0.125, 10, 5, 0, Math.PI * 2, 0, Math.PI * 0.52).rotateX(0.35).translate(0, 1.63, 0.012), 0, HAIR, 0),
+  ];
+  for (const s of [-1, 1]) {
+    const arm = s < 0 ? 1 : 2, leg = s < 0 ? 3 : 4;
+    list.push(part(tube(0.058, 0.042, 0.56, s * 0.235, 1.38), arm, 0xffffff, 1),
+      part(new THREE.SphereGeometry(0.05, 6, 5).translate(s * 0.235, 0.8, 0), arm, SKIN, 0),
+      part(tube(0.085, 0.055, 0.8, s * 0.092, 0.88), leg, PANTS, 0),
+      part(new THREE.BoxGeometry(0.1, 0.08, 0.25).translate(s * 0.092, 0.04, -0.05), leg, SHOE, 0));
+  }
+  return mergeGeometries(list);
+})();
+// aAnim: faza kroku, rozmach, ręce w górze (0–1), bezwładne machanie (0–1)
+const personAnim = new THREE.InstancedBufferAttribute(new Float32Array(MAXP * 4), 4).setUsage(THREE.DynamicDrawUsage);
+personGeo.setAttribute('aAnim', personAnim);
+const personMat = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+personMat.onBeforeCompile = (sh) => {
+  sh.vertexShader = `attribute vec2 aLimb; attribute vec4 aAnim;
+    vec3 rx(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x, p.y * c - p.z * s, p.y * s + p.z * c); }
+    vec3 rz(vec3 p, float a) { float c = cos(a), s = sin(a); return vec3(p.x * c - p.y * s, p.x * s + p.y * c, p.z); }
+    // kąt w biodrze/barku, zgięcie kolana/łokcia, odchylenie w bok
+    vec3 limbAngles() {
+      float l = aLimb.x, ph = aAnim.x, am = aAnim.y;
+      bool leg = l > 2.5; float side = (l < 1.5 || (l > 2.5 && l < 3.5)) ? -1.0 : 1.0;
+      float w = ph + (side > 0.0 ? 3.14159 : 0.0) + (leg ? 0.0 : 3.14159);
+      float up = leg ? 0.0 : aAnim.z, fl = aAnim.w;
+      float a = sin(w) * am * (leg ? 0.62 : 0.55) + (leg ? 0.06 * am : 0.0);
+      float b = leg ? -am * 1.15 * max(0.0, cos(w)) * step(0.02, am) : 0.12 + am * 0.75;
+      float o = leg ? 0.0 : side * 0.07;
+      a = mix(a, 2.75 + sin(ph * 1.3 + side) * 0.3, up); b = mix(b, 0.35 + 0.3 * sin(ph * 1.7 + side * 2.0), up); o = mix(o, -side * 0.25, up);
+      a += fl * sin(ph * 1.6 + l * 2.1) * 1.3; b = mix(b, leg ? -0.7 : 0.8, fl); o += fl * side * (0.6 + 0.4 * sin(ph + l));
+      return vec3(a, b, o);
+    }
+    vec3 limb(vec3 p, bool isN) {
+      if (aLimb.x < 0.5) return p;
+      vec3 k = limbAngles(); bool leg = aLimb.x > 2.5;
+      float side = (aLimb.x < 1.5 || (leg && aLimb.x < 3.5)) ? -1.0 : 1.0;
+      vec3 top = vec3(side * (leg ? 0.092 : 0.235), leg ? 0.88 : 1.36, 0.0), mid = vec3(top.x, leg ? 0.47 : 1.08, 0.0);
+      float low = smoothstep(mid.y + 0.07, mid.y - 0.07, position.y);
+      if (isN) return rz(rx(rx(p, k.y * low), k.x), k.z);
+      p = rx(p - mid, k.y * low) + mid - top;
+      return rz(rx(p, k.x), k.z) + top;
+    }\n` + sh.vertexShader
+    .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\n objectNormal = limb(objectNormal, true);')
+    .replace('#include <begin_vertex>', 'vec3 transformed = limb(position, false);')
+    .replace('#include <color_vertex>', 'vColor = mix(color, instanceColor, aLimb.y);');
+};
+const people = new THREE.InstancedMesh(personGeo, personMat, MAXP);
 for (const m of [trunks, crowns, people]) { m.frustumCulled = false; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); planet.add(m); }
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 
@@ -275,7 +335,7 @@ function populate() {
     const town = towns[k % towns.length];
     const d = randLandDir(0.3, 7, town, 0.1) || randLandDir();
     const h = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)); h.addScaledVector(d, -h.dot(d)).normalize();
-    items.people.push({ d, h, i: k, state: 'walk', speed: rand(0.9, 1.6), panic: 0, phase: rand(0, 6), pos: new THREE.Vector3(), vel: new THREE.Vector3(), spin: new THREE.Vector3(), t: 0, home: town });
+    items.people.push({ d, h, ht: h.clone(), v: 0, up: 0, amp: 0, idle: rand(-8, 3), check: rand(0, 0.4), i: k, state: 'walk', speed: rand(0.9, 1.6), panic: 0, phase: rand(0, 6), pos: new THREE.Vector3(), vel: new THREE.Vector3(), spin: new THREE.Vector3(), t: 0, home: town });
     people.setColorAt(k, new THREE.Color(clothes[k % clothes.length]));
   }
   people.count = MAXP;
@@ -427,15 +487,15 @@ function throwPerson(pr, c) {
   pr.pos.copy(pr.d).multiplyScalar(radiusLocal(pr.d) + 0.3);
   _v1.subVectors(pr.d, c).normalize();
   pr.vel.copy(_v1).multiplyScalar(rand(6, 14)).addScaledVector(pr.d, rand(8, 16));
-  pr.spin.set(rand(-8, 8), rand(-8, 8), rand(-8, 8));
+  pr.spin.set(rand(-5, 5), rand(-3, 3), rand(-5, 5));
 }
 function scare(pr, c) {
-  pr.panic = rand(5, 9);
+  pr.panic = rand(5, 9); pr.idle = -rand(4, 10); pr.wave = Math.random() < 0.45;
   // uciekaj od wybuchu (kierunek styczny do powierzchni)
   _v1.subVectors(pr.d, c);
-  pr.h.copy(_v1).addScaledVector(pr.d, -_v1.dot(pr.d));
-  if (pr.h.lengthSq() < 1e-8) pr.h.set(1, 0, 0).addScaledVector(pr.d, -pr.d.x);
-  pr.h.normalize();
+  pr.ht.copy(_v1).addScaledVector(pr.d, -_v1.dot(pr.d));
+  if (pr.ht.lengthSq() < 1e-8) pr.ht.copy(pr.h);
+  pr.ht.normalize();
 }
 function destroyNear(c, Rm) {
   const cosA = Math.cos(Rm / R0), cosFlee = Math.cos((Rm + 45) / R0);
@@ -478,7 +538,15 @@ export function impact(point, R, outNormal = new THREE.Vector3()) {
 }
 // trafienie w ścianę budynku: podmuch na tej wysokości, a gdy grunt jest blisko — także krater
 export function wallDecal(point, n, R) {
-  if (!alive) return;
+  if (!alive) {
+    // w polu odłamków trafienie popycha albo rozbija skałę
+    if (!inSpace()) return;
+    const n0 = blastShards(point, Math.min(17, R));
+    stats.destroyed += n0;
+    planet.worldToLocal(_sp.copy(point));
+    for (let k = 0; k < 5; k++) city.puff(_sp, _sf.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(3 + R * 2), 1 + R * 0.8, 2 + R, rand(1.5, 3));
+    return;
+  }
   const Rm = Math.min(60, R * 5), c = localDir(point, new THREE.Vector3());
   const pr = _v1.subVectors(point, planet.position).length(), h = pr - radiusLocal(c);
   if (h < Rm * 0.7) { crater(point, Math.max(3, Rm * (1 - 0.6 * h / Rm))); if (Rm > 8) city.shockwave(c, Rm * 0.8); }
@@ -486,7 +554,7 @@ export function wallDecal(point, n, R) {
 }
 // ściany budynków są twarde (dla gracza, wojowników i pocisków)
 export function pillarHit(p, margin, outN) {
-  if (!alive) return false;
+  if (!alive) return !!shardAt(p, margin, outN);
   const h = city.buildingAt(planet.worldToLocal(_sp.copy(p)), margin);
   if (!h) return false;
   if (outN) outN.copy(h.n).applyQuaternion(planet.quaternion);
@@ -498,6 +566,20 @@ export function ram(p, dir) {
   return city.ram(planet.worldToLocal(_sp.copy(p)), _sf.copy(dir).applyQuaternion(_qi.copy(planet.quaternion).invert()));
 }
 export function isOpen() { return true; }
+// wysokość gruntu na szczycie planety (działa też, gdy planeta dopiero się składa)
+export function homeY() { const d = localDir(_sp.set(0, R0, 0).add(CENTER), new THREE.Vector3()); return CENTER.y + Math.max(radiusLocal(d), R0 + baseH(d)); }
+// po wybuchu nie ma już planety, tylko pole lewitujących odłamków
+export function inSpace() { return shatterState.burst && !shatterState.gather; }
+export const spaceReady = () => inSpace() && shatterState.bt > 5;
+// ile trzeba odsunąć punkt od odłamka (0 = nic nie dotyka); kierunek w outN
+export function shardPush(p, margin, outN) { const h = shardAt(p, margin, outN); return h ? h.depth : 0; }
+export const shardCount = () => `${shardsLeft()}/${NPLATES}`;
+// zbierz odłamki w nową planetę (na życzenie gracza)
+export function rebuild() {
+  if (!inSpace() || shatterState.bt < 2) return false;
+  startGather();
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Zapytania o teren (gracz zawsze w okolicy "góry" planety)
@@ -649,55 +731,109 @@ export function aimTargets(out) {
 // ---------------------------------------------------------------------------
 // Ludzie: spacer po planecie, ucieczka przed wybuchami, wyrzucanie w powietrze
 // ---------------------------------------------------------------------------
-const _pq = new THREE.Quaternion(), _pm = new THREE.Matrix4(), _pf = new THREE.Vector3();
+const _eu = new THREE.Euler(), _pq = new THREE.Quaternion(), _pm = new THREE.Matrix4(), _pf = new THREE.Vector3();
+const _hl = new THREE.Vector3(), _px = new THREE.Vector3(), _tq = new THREE.Quaternion();
+const X = new THREE.Vector3(1, 0, 0);
+// obracaj się płynnie w stronę ht (z ograniczoną szybkością)
+function steer(p, rate, dt) {
+  p.ht.addScaledVector(p.d, -p.ht.dot(p.d));
+  if (p.ht.lengthSq() < 1e-8) p.ht.copy(p.h); p.ht.normalize();
+  const ang = Math.atan2(_px.crossVectors(p.h, p.ht).dot(p.d), p.h.dot(p.ht));
+  p.h.applyAxisAngle(p.d, clamp(ang, -rate * dt, rate * dt));
+  p.h.addScaledVector(p.d, -p.h.dot(p.d)).normalize();
+}
+// ustaw postać: d = miejsce, h = przód, tilt = pochylenie do przodu, lift = wysokość nad gruntem
+function putPerson(p, r, tilt) {
+  _m.lookAt(_v1.set(0, 0, 0), p.h, p.d);
+  _pq.setFromRotationMatrix(_m);
+  if (tilt) _pq.multiply(_tq.setFromAxisAngle(X, -tilt));
+  people.setMatrixAt(p.i, _pm.compose(_v2.copy(p.d).multiplyScalar(r), _pq, _s.set(1, 1, 1)));
+}
 function updatePeople(dt, t) {
   let alivePeople = 0;
+  localDir(lastHead, _hl);
+  const A = personAnim.array;
   for (const p of items.people) {
+    let flail = 0, armsUp = 0;
+    const k8 = 1 - Math.exp(-dt * 7);
     if (p.state === 'walk') {
       alivePeople++;
-      const sp = p.speed * (p.panic > 0 ? 3.2 : 1);
       p.panic = Math.max(0, p.panic - dt);
-      p.d.addScaledVector(p.h, sp * dt / R0).normalize();
-      p.h.addScaledVector(p.d, -p.h.dot(p.d)).normalize();
-      if (Math.random() < dt * 0.4) p.h.applyAxisAngle(p.d, rand(-0.8, 0.8));
-      if (baseH(p.d) + craterSum(p.d) < -0.6) p.h.negate();       // nie wchodź do wody
-      const r = radiusLocal(p.d);
-      _pf.copy(p.h);
-      _m.lookAt(_v1.set(0, 0, 0), _pf, p.d);
-      _pq.setFromRotationMatrix(_m);
-      const bob = Math.abs(Math.sin(t * (p.panic > 0 ? 14 : 8) + p.phase)) * 0.08;
-      _pm.compose(_v2.copy(p.d).multiplyScalar(r - 0.05 + bob), _pq, _s.set(1, 1, 1));
-      people.setMatrixAt(p.i, _pm);
+      p.idle -= dt;
+      const run = p.panic > 0;
+      // spacer z przystankami: staje, rozgląda się, a gdy gracz jest blisko — patrzy na niego
+      if (p.idle < -12 && !run) { p.idle = rand(2, 6); p.greet = Math.random() < 0.35; }
+      const stop = !run && p.idle > 0;
+      const near = _hl.dot(p.d) > 0.982;
+      if (stop) {
+        if (near) { p.ht.subVectors(_hl, p.d); armsUp = p.greet && p.idle < 2.2 && p.idle > 0.4 ? 1 : 0; }
+        else if (Math.random() < dt * 0.6) p.ht.applyAxisAngle(p.d, rand(-1.3, 1.3));
+      } else if (Math.random() < dt * (run ? 1.2 : 0.35)) p.ht.applyAxisAngle(p.d, rand(-0.7, 0.7));
+      // co jakiś czas sprawdź, czy przed nogami nie ma wody albo ściany
+      p.check -= dt;
+      if (p.check <= 0 && !stop) {
+        p.check = rand(0.25, 0.4);
+        _pf.copy(p.d).addScaledVector(p.h, (run ? 3.5 : 1.8) / R0).normalize();
+        const r = radiusLocal(_pf);
+        if (r < R0 - 0.5) { p.ht.copy(p.h).negate(); p.check = 1.2; }
+        else if (city.buildingAt(_px.copy(_pf).multiplyScalar(r + 1), 0.3) && !city.buildingAt(_px.copy(p.d).multiplyScalar(radiusLocal(p.d) + 1), 0)) {
+          p.ht.copy(p.h).applyAxisAngle(p.d, (p.i % 2 ? 1 : -1) * rand(1.2, 2)); p.check = 0.7;
+        }
+      }
+      steer(p, run ? 6 : 2.6, dt);
+      const goal = stop ? 0 : p.speed * (run ? 3.3 : 1);
+      p.v += (goal - p.v) * (1 - Math.exp(-dt * (run ? 5 : 3)));
+      p.d.addScaledVector(p.h, p.v * dt / R0).normalize();
+      // krok dopasowany do prędkości, żeby stopy się nie ślizgały
+      p.phase += dt * (p.v < 0.15 ? 1.6 : 6.28 * p.v / (1.15 + p.v * 0.3));
+      p.amp += (clamp(0.25 + p.v * 0.42, 0, 1.35) * Math.min(1, p.v * 2) - p.amp) * k8;
+      if (run && p.wave) armsUp = 1;
+      putPerson(p, radiusLocal(p.d) + Math.abs(Math.cos(p.phase)) * 0.035 * p.amp - 0.02, run ? 0.2 : p.v * 0.03);
     } else if (p.state === 'fly') {
-      p.t += dt;
+      p.t += dt; flail = 1; p.phase += dt * 9; p.amp = 0;
       _v1.copy(p.pos).normalize();
       p.vel.addScaledVector(_v1, -9.8 * dt);
       p.pos.addScaledVector(p.vel, dt);
-      _pq.setFromEuler(new THREE.Euler(p.spin.x * p.t, p.spin.y * p.t, p.spin.z * p.t));
-      _pm.compose(p.pos, _pq, _s.set(1, 1, 1));
-      people.setMatrixAt(p.i, _pm);
-      if (alive && p.t > 0.3 && p.pos.length() < radiusLocal(_v1) + 0.2) { p.state = 'dead'; p.t = 0; }
-      if (p.t > 12) { p.state = 'dead'; p.t = 0; }
+      _pq.setFromEuler(_eu.set(p.spin.x * p.t, p.spin.y * p.t, p.spin.z * p.t));
+      // obrót wokół środka ciała, nie stóp
+      _v2.set(0, -0.9, 0).applyQuaternion(_pq).add(p.pos).addScaledVector(_v1, 0.9);
+      people.setMatrixAt(p.i, _pm.compose(_v2, _pq, _s.set(1, 1, 1)));
+      if ((alive && p.t > 0.3 && p.pos.length() < radiusLocal(_v1) + 0.2) || p.t > 12) {
+        // ląduje twarzą do ziemi i jeszcze kawałek sunie; część osób po chwili wstaje i ucieka
+        p.d.copy(p.pos).normalize(); p.vel.addScaledVector(p.d, -p.vel.dot(p.d));
+        p.v = Math.min(7, p.vel.length());
+        if (p.v > 0.1) p.h.copy(p.vel).normalize(); else p.h.addScaledVector(p.d, -p.h.dot(p.d)).normalize();
+        p.state = 'dead'; p.t = 0; p.rises = Math.random() < 0.55 && radiusLocal(p.d) > R0 - 0.8;
+      }
     } else if (p.state === 'dead') {
       p.t += dt;
-      if (p.t > 3) { p.state = 'gone'; p.t = 0; people.setMatrixAt(p.i, ZERO); }
+      p.v *= Math.pow(0.05, dt); p.d.addScaledVector(p.h, p.v * dt / R0).normalize(); p.h.addScaledVector(p.d, -p.h.dot(p.d)).normalize();
+      p.amp = 0;
+      const up = p.rises ? smooth(2, 3.1, p.t) : 0;
+      flail = 0.45 * (1 - up);
+      putPerson(p, radiusLocal(p.d) + 0.14 * (1 - up), 1.5 * (1 - up));
+      if (p.rises) { alivePeople++; if (p.t > 3.1) { p.state = 'walk'; p.panic = rand(4, 8); p.wave = false; p.v = 0; p.ht.copy(p.h).applyAxisAngle(p.d, Math.PI * rand(0.7, 1.3)); } }
+      else if (p.t > 3.5) { p.state = 'gone'; p.t = 0; people.setMatrixAt(p.i, ZERO); }
     } else if (p.state === 'gone') {
       // po chwili z domów wychodzą nowi mieszkańcy
       p.t += dt;
       if (p.t > 25 && alive) {
         const d = randLandDir(0.3, 7, p.home, 0.1);
-        if (d) { p.d.copy(d); p.state = 'walk'; p.panic = 0; }
+        if (d) { p.d.copy(d); p.state = 'walk'; p.panic = 0; p.v = 0; }
       }
     }
+    p.up += (armsUp - p.up) * k8;
+    const j = p.i * 4;
+    A[j] = p.phase; A[j + 1] = p.amp; A[j + 2] = p.up; A[j + 3] = flail;
   }
-  people.instanceMatrix.needsUpdate = true;
+  people.instanceMatrix.needsUpdate = true; personAnim.needsUpdate = true;
   stats.people = alivePeople;
 }
 
 // ---------------------------------------------------------------------------
 // Zniszczenie planety (w pełni naładowana wielka kula)
 // ---------------------------------------------------------------------------
-const DS = { on: false, regrow: 0 };
+const DS = { on: false };
 const lastHead = new THREE.Vector3(0, 2, 0);
 export function isAlive() { return alive; }
 export function destroyPlanet(pointWorld) {
@@ -738,18 +874,13 @@ function regenerate() {
   populate();
   initShips();
   alive = true;
+  env.position.set(0, 0, 0);
   for (const o of [surface, ocean, atmo, trunks, crowns, people]) o.visible = true;
   city.setCityVisible(true);
   ocean.material.opacity = 0.86; ocean.material.emissive.setRGB(0, 0, 0); ocean.scale.setScalar(1);
   atmo.material.uniforms.uColor.value.setHex(0x4a90ff); atmo.material.uniforms.uK.value = 1;
-  planet.scale.setScalar(0.02);
-  DS.grow = 0;
 }
 function updateDestruction(dt) {
-  if (DS.grow !== undefined && DS.grow < 1) {
-    DS.grow = Math.min(1, DS.grow + dt / 2.5);
-    planet.scale.setScalar(Math.max(0.02, 1 - Math.pow(1 - DS.grow, 3)));
-  }
   if (!DS.on) return;
   updateShatter(dt, hooks);
   const t = shatterState.t;
@@ -766,8 +897,10 @@ function updateDestruction(dt) {
     planet.position.copy(CENTER);
     const bt = shatterState.bt;
     atmo.material.uniforms.uK.value = Math.max(0, 0.55 - bt / 2);
-    if (bt > 15) fadeShatter(Math.pow(0.15, dt));
-    if (bt > 18) regenerate();
+    // gwiazdy i słońce podążają za graczem — może odlecieć dowolnie daleko
+    env.position.copy(lastHead);
+    if (bt > 1.5) city.setRocksVisible(true);
+    if (shatterState.gather && shatterState.gt > T_GATHER) regenerate();
   }
 }
 // żar kraterów stygnie, fale w gruncie podążają za ścianą kurzu
@@ -781,7 +914,9 @@ function updateSurfaceFx(dt) {
 }
 export function destructionText() {
   if (!DS.on) return '';
-  return shatterState.burst ? (shatterState.bt > 13 ? 'Nowa planeta za chwilę…' : 'PLANETA ZNISZCZONA!') : shatterState.lifted ? 'Skorupa się rozpada!' : 'Planeta pęka!';
+  if (shatterState.gather) return 'Odłamki składają się w planetę…';
+  if (shatterState.burst) return shatterState.bt < 5 ? 'PLANETA ZNISZCZONA!' : shatterState.bt < 11 ? 'Lataj między odłamkami.  B = nowa planeta' : '';
+  return shatterState.lifted ? 'Skorupa się rozpada!' : 'Planeta pęka!';
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +954,7 @@ export function setWorldMode() {
 export function init() {
   buildSurface();
   city.initCity({ planet, R0, groundR: radiusLocal, alive: () => alive, onFront, onDown: () => { stats.buildings = Math.max(0, stats.buildings - 1); stats.destroyed++; } });
-  initShatter({ planet, R0, dirs, index: geo.index.array });
+  initShatter({ planet, R0, groundR: radiusLocal, dirs, index: geo.index.array });
   populate();
   initShips();
   if (towns[0]) {
@@ -828,3 +963,4 @@ export function init() {
   }
   setWorldMode();
 }
+export const debugPeople = items.people;

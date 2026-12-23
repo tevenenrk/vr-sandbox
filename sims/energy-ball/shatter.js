@@ -2,7 +2,9 @@
 // więc widać na nich kratery, lasy i brzegi mórz). Fazy:
 //   1. pęknięcia biegną od miejsca trafienia i obiegają całą planetę, z ziemi biją gejzery ognia,
 //   2. płyty odrywają się jedna po drugiej, w szczelinach świeci jądro,
-//   3. jądro się zapada i wybucha: płyty odlatują, obracając się i stygnąc, wokół rozchodzi się pierścień.
+//   3. jądro się zapada i wybucha: płyty odlatują, obracając się i stygnąc, wokół rozchodzi się pierścień,
+//   4. odłamki wyhamowują i lewitują — zostaje pole skał, między którymi można swobodnie latać
+//      (są twarde, dają się popchnąć i rozbić). Na życzenie gracza zbierają się z powrotem w planetę.
 // Ruch wszystkich płyt liczy shader (jedno wywołanie rysowania).
 import * as THREE from 'three';
 import { scene, rand, clamp, smooth, glowTex } from './core.js';
@@ -16,6 +18,8 @@ const LAYERS = [0.955, 0.86, 0.62];              // warstwy boku płyty (ułamek
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3(), _n = new THREE.Vector3();
 const _q = new THREE.Quaternion();
 
+let seeds = [], surfR;
+const MAXBITS = 420;
 let R0, group, mesh, geo, crackMesh, core, coreGlow, ringMesh, ring2, bits;
 let sdirs, border, vSrc, nTop, sideEdges, nSideStart, plates = [];
 const uniforms = {
@@ -29,26 +33,34 @@ const NOISE = /* glsl */`
     return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
                mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }`;
 
+// do której płyty należy kierunek (z poszarpanymi krawędziami)
+const _j = [0, 0, 0];
+function jag(x, y, z) {
+  const j = 0.05;
+  _j[0] = x + j * Math.sin(y * 19 + z * 7) + 0.02 * Math.sin(z * 53);
+  _j[1] = y + j * Math.sin(z * 17 + x * 9) + 0.02 * Math.sin(x * 47);
+  _j[2] = z + j * Math.sin(x * 23 + y * 5) + 0.02 * Math.sin(y * 61);
+}
+const score = (s) => (_j[0] * s.d.x + _j[1] * s.d.y + _j[2] * s.d.z) * s.w;
+function classify(x, y, z) {
+  jag(x, y, z);
+  let best = -9, bi = 0;
+  for (let k = 0; k < NP; k++) { const v = score(seeds[k]); if (v > best) { best = v; bi = k; } }
+  return bi;
+}
+
 // podział siatki (raz, przy wczytaniu) — topologia się nie zmienia, przy wybuchu wpisujemy tylko pozycje
 export function initShatter(o) {
-  R0 = o.R0; group = o.planet;
+  R0 = o.R0; group = o.planet; surfR = o.groundR;
   const { dirs, index } = o, nV = dirs.length / 3, nF = index.length / 3;
-  const seeds = [];
+  seeds = [];
   while (seeds.length < NP) {
     const d = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
     if (seeds.every(s => s.d.dot(d) < 0.955)) seeds.push({ d, w: rand(0.93, 1.05) });
     else if (Math.random() < 0.01) seeds.push({ d, w: 0.97 });
   }
   const vp = new Uint8Array(nV);
-  for (let i = 0; i < nV; i++) {
-    let x = dirs[i * 3], y = dirs[i * 3 + 1], z = dirs[i * 3 + 2];
-    // poszarpane krawędzie
-    const j = 0.05;
-    const nx = x + j * Math.sin(y * 19 + z * 7) + 0.02 * Math.sin(z * 53), ny = y + j * Math.sin(z * 17 + x * 9) + 0.02 * Math.sin(x * 47), nz = z + j * Math.sin(x * 23 + y * 5) + 0.02 * Math.sin(y * 61);
-    let best = -9, bi = 0;
-    for (let k = 0; k < NP; k++) { const s = seeds[k], v = (nx * s.d.x + ny * s.d.y + nz * s.d.z) * s.w; if (v > best) { best = v; bi = k; } }
-    vp[i] = bi;
-  }
+  for (let i = 0; i < nV; i++) vp[i] = classify(dirs[i * 3], dirs[i * 3 + 1], dirs[i * 3 + 2]);
   const fp = new Uint8Array(nF), near = new Uint8Array(nV);
   for (let f = 0; f < nF; f++) {
     const a = index[f * 3], b = index[f * 3 + 1], c = index[f * 3 + 2];
@@ -179,13 +191,16 @@ export function initShatter(o) {
   ring2 = new THREE.Mesh(ringMesh.geometry, ringMat());
   for (const r of [ringMesh, ring2]) { r.visible = false; r.frustumCulled = false; }
   // drobne odłamki
-  bits = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0), new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }), 200);
+  bits = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0), new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }), MAXBITS);
   bits.frustumCulled = false; bits.visible = false;
   scene.add(core, coreGlow, ringMesh, ring2, bits);
 
   plates = seeds.map((s, i) => ({ i, d: s.d, c: new THREE.Vector3(), n: 0, off: new THREE.Vector3(), q: new THREE.Quaternion(), ax: new THREE.Vector3(), v: new THREE.Vector3(), pivot: new THREE.Vector3(), rot: 0 }));
   for (let i = 0; i < nTop; i++) { const p = plates[pl[i]], v = src[i]; p.c.x += dirs[v * 3]; p.c.y += dirs[v * 3 + 1]; p.c.z += dirs[v * 3 + 2]; p.n++; }
   for (const p of plates) if (p.n) p.c.normalize(); else p.c.copy(p.d);
+  // kula otaczająca klin (do szybkich testów zderzeń)
+  for (const p of plates) { p.mid = p.c.clone().multiplyScalar(R0 * 0.74); p.R = R0 * 0.4; }
+  for (let i = 0; i < nTop; i++) { const p = plates[pl[i]], v = src[i] * 3; p.R = Math.max(p.R, _a.set(dirs[v], dirs[v + 1], dirs[v + 2]).multiplyScalar(R0 * 1.06).distanceTo(p.mid)); }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +209,7 @@ export const shatterState = S;
 
 // hitLocal — miejsce trafienia (układ planety, kierunek), playerLocal — kierunek do gracza
 export function startShatter(hitLocal, playerLocal) {
-  S.on = true; S.t = 0; S.burst = S.lifted = S.filled = S.imploded = false; S.geyser = 0; S.pops = 0;
+  S.on = true; S.t = 0; S.burst = S.lifted = S.filled = S.imploded = S.gather = false; S.bt = 0; S.geyser = 0; S.pops = 0;
   S.hit.copy(hitLocal).normalize(); S.up.copy(playerLocal).normalize();
   uniforms.uHeat.value = 1;
   for (const p of plates) {
@@ -207,6 +222,7 @@ export function startShatter(hitLocal, playerLocal) {
     p.side.normalize();
     p.ax.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
     p.lift = rand(7, 24); p.turn = rand(0.05, 0.22); p.rot = 0; p.spin = rand(0.08, 0.4);
+    p.hp = 5; p.dead = false; p.push = 0; p.ph = rand(0, 6.28);
     p.off.set(0, 0, 0); p.q.identity(); p.o = new THREE.Vector3();
     p.pivot.copy(p.c).multiplyScalar(R0 * 0.88);
   }
@@ -272,6 +288,7 @@ function setPlates() {
     // obrót wokół środka płyty, nie planety
     _a.copy(p.pivot).applyQuaternion(_q);
     p.off.copy(p.pivot).sub(_a).add(p.o);
+    if (p.dead) p.off.set(0, 1e6, 0);              // rozbita — poza zasięgiem kamery
     uniforms.uOff.value[p.i].copy(p.off); uniforms.uRot.value[p.i].set(_q.x, _q.y, _q.z, _q.w);
   }
 }
@@ -332,7 +349,7 @@ export function updateShatter(dt, hooks) {
     if (im > 0 && !S.imploded) { S.imploded = true; sfx.tone({ type: 'sine', f0: 36, f1: 190, gain: 0.6, dur: T_IMPLODE }); }
     if (lt >= T_LIFT + T_IMPLODE) doBurst(hooks);
   }
-  if (S.burst) afterBurst(dt, hooks);
+  if (S.gather) gatherUp(dt); else if (S.burst) afterBurst(dt, hooks);
 }
 function doBurst(hooks) {
   S.burst = true; S.bt = 0;
@@ -349,14 +366,12 @@ function doBurst(hooks) {
   // drobnica: rój skał, w większości w płaszczyźnie pierścienia
   S.bits.length = 0;
   const up = _c.copy(S.up).applyQuaternion(group.quaternion).clone();
-  const c = new THREE.Color();
   for (let i = 0; i < 200; i++) {
     const d = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
     const u = d.dot(up);
     if (u > 0.55) d.addScaledVector(up, -u * 1.4).normalize();
     const s = Math.pow(Math.random(), 3) * 8 + 0.8;
-    S.bits.push({ p: center.clone().addScaledVector(d, R0 * rand(0.3, 0.8)), v: d.clone().multiplyScalar(rand(25, 95)), s, ax: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(), w: rand(0.4, 2.5), r: rand(0, 6), hot: rand(0.4, 1) });
-    bits.setColorAt(i, c.setRGB(3, 1, 0.3));
+    S.bits.push({ p: center.clone().addScaledVector(d, R0 * rand(0.3, 0.8)), v: d.clone().multiplyScalar(rand(12, 62)), s, ax: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(), w: rand(0.4, 2.5), r: rand(0, 6), hot: rand(0.4, 1) });
   }
   bits.visible = true;
   for (const [r, tilt] of [[ringMesh, 0.18], [ring2, 0.9]]) {
@@ -368,8 +383,14 @@ const _m = new THREE.Matrix4(), _s = new THREE.Vector3(), _col = new THREE.Color
 function afterBurst(dt, hooks) {
   S.bt += dt;
   const bt = S.bt, center = group.position;
-  const drag = Math.pow(0.93, dt);
-  for (const p of plates) { p.o.addScaledVector(p.v, dt); p.v.multiplyScalar(drag); p.rot += p.spin * dt; }
+  // hamowanie: po kilkunastu sekundach zostaje lewitujące pole odłamków
+  const drag = Math.pow(0.85, dt), slow = Math.pow(0.9, dt);
+  for (const p of plates) {
+    p.o.addScaledVector(p.v, dt); p.v.multiplyScalar(drag);
+    p.o.addScaledVector(p.c, Math.cos(bt * 0.35 + p.ph) * 0.45 * dt * Math.min(1, bt / 8)); // powolne unoszenie się
+    p.rot += p.spin * dt;
+    if (Math.abs(p.spin) > 0.025) p.spin *= slow;
+  }
   setPlates();
   uniforms.uHeat.value = Math.max(0.12, 1.15 - bt * 0.085); // płyty stygną
   // jądro: rozszerza się tylko do wnętrza dawnej planety i gaśnie
@@ -383,11 +404,13 @@ function afterBurst(dt, hooks) {
   ring2.scale.setScalar(R0 * 0.4 + bt * 190); ring2.material.uniforms.uA.value = Math.max(0, 0.6 - bt / 6);
   for (let i = 0; i < S.bits.length; i++) {
     const b = S.bits[i];
-    b.p.addScaledVector(b.v, dt); b.v.multiplyScalar(drag); b.r += b.w * dt; b.hot = Math.max(0, b.hot - dt * 0.12);
+    b.p.addScaledVector(b.v, dt); b.v.multiplyScalar(drag); b.r += b.w * dt; if (b.w > 0.15) b.w *= slow; b.hot = Math.max(0, b.hot - dt * 0.12);
     bits.setMatrixAt(i, _m.compose(b.p, _q.setFromAxisAngle(b.ax, b.r), _s.setScalar(b.s)));
     bits.setColorAt(i, _col.setRGB(0.3 + b.hot * 3, 0.24 + b.hot * 0.9, 0.2 + b.hot * 0.15));
   }
+  bits.count = S.bits.length;
   bits.instanceMatrix.needsUpdate = true; bits.instanceColor.needsUpdate = true;
+  ringMesh.visible = ring2.visible = bt < 6;
   // wtórne wybuchy na odlatujących płytach
   S.pops -= dt;
   if (S.pops <= 0 && bt < 7) {
@@ -397,13 +420,137 @@ function afterBurst(dt, hooks) {
     if (w.distanceTo(hooks.head) > 80) { boom(w, rand(5, 11), { light: false, color: 0xff6a20, hot: 0xffe8c0, spark: 0xffb060, smoke: false, flash: 0.5 }); sfx.explode(w, 2.5); }
   }
 }
-// k: 1 → 0 pod koniec, odłamki znikają
-export function fadeShatter(k) {
-  mesh.scale.setScalar(1);
-  for (const b of S.bits) b.s *= k;
-  for (const p of plates) p.o.multiplyScalar(1 + (1 - k) * 0.8);
+// ---------------------------------------------------------------------------
+// Pole odłamków: zderzenia i rozbijanie
+// ---------------------------------------------------------------------------
+const _l = new THREE.Vector3(), _g = new THREE.Vector3(), _w = new THREE.Vector3(), _iq = new THREE.Quaternion();
+// głębokość punktu w klinie (m, ujemna = na zewnątrz); l = punkt w układzie nieruszonej płyty
+function plateDepth(p, l) {
+  const r = l.length();
+  if (r < 1) return -R0 * 0.36;
+  const k = r / R0;
+  // tak samo zwężają się warstwy boku w fill()
+  const sh = k > 0.955 ? 0 : k > 0.86 ? (0.955 - k) / 0.095 * 0.12 : k > 0.62 ? 0.12 + (0.86 - k) / 0.24 * 0.28 : 0.4 + (0.62 - k) / 0.26 * 0.6;
+  if (sh >= 0.97) return r - R0 * 0.38;
+  const f = 1 / (1 - sh);
+  let x = p.c.x + (l.x / r - p.c.x) * f, y = p.c.y + (l.y / r - p.c.y) * f, z = p.c.z + (l.z / r - p.c.z) * f;
+  const n = Math.hypot(x, y, z) || 1; x /= n; y /= n; z /= n;
+  jag(x, y, z);
+  const me = seeds[p.i], v = score(me);
+  let side = 1e9;
+  for (let j = 0; j < NP; j++) {
+    if (j === p.i) continue;
+    const s = seeds[j], d = (v - score(s)) / Math.max(0.2, s.d.distanceTo(me.d));
+    if (d < side) side = d;
+  }
+  return Math.min(side * r * (1 - sh), surfR(_g.set(x, y, z)) - r, r - R0 * 0.36);
+}
+const hit = { plate: null, bit: null, depth: 0 };
+// odłamek w punkcie świata (z marginesem); out = kierunek "na zewnątrz"
+export function shardAt(world, margin, out) {
+  if (!S.burst || S.gather) return null;
+  for (const b of S.bits) {
+    const d = b.s * 0.85 + margin - _w.subVectors(world, b.p).length();
+    if (b.s < 1.2 || d < 0) continue;
+    if (out) out.copy(_w).normalize();
+    hit.plate = null; hit.bit = b; hit.depth = d;
+    return hit;
+  }
+  for (const p of plates) {
+    if (p.dead) continue;
+    // świat → układ planety → układ płyty przed obrotem
+    _w.copy(world).sub(group.position).applyQuaternion(_iq.copy(group.quaternion).invert());
+    _l.copy(_w).sub(p.off).applyQuaternion(_iq.copy(p.q).invert());
+    if (_l.distanceTo(p.mid) > p.R + margin) continue;
+    const d = plateDepth(p, _l) + margin;
+    if (d < 0) continue;
+    if (out) {
+      const e = 0.6, x = _l.x, y = _l.y, z = _l.z, d0 = d - margin;
+      const gx = plateDepth(p, _l.set(x + e, y, z)) - d0, gy = plateDepth(p, _l.set(x, y + e, z)) - d0, gz = plateDepth(p, _l.set(x, y, z + e)) - d0;
+      out.set(-gx, -gy, -gz);
+      if (out.lengthSq() < 1e-8) out.copy(p.c);
+      out.normalize().applyQuaternion(p.q).applyQuaternion(group.quaternion);
+    }
+    hit.plate = p; hit.bit = null; hit.depth = d;
+    return hit;
+  }
+  return null;
+}
+const plateCenter = (p, out) => out.copy(p.mid).applyQuaternion(p.q).add(p.off).applyQuaternion(group.quaternion).add(group.position);
+function addBit(b) {
+  if (S.bits.length < MAXBITS) { S.bits.push(b); return; }
+  // najmniejszy z kilku losowych ustępuje miejsca
+  let m = Math.floor(rand(0, MAXBITS));
+  for (let k = 0; k < 6; k++) { const j = Math.floor(rand(0, MAXBITS)); if (S.bits[j].s < S.bits[m].s) m = j; }
+  S.bits[m] = b;
+}
+function crumble(at, R, n, size, push) {
+  for (let i = 0; i < n; i++) {
+    _a.set(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
+    addBit({ p: at.clone().addScaledVector(_a, R * rand(0.1, 0.8)), v: _a.clone().multiplyScalar(rand(3, 13)).addScaledVector(push, rand(0.4, 1.2)), s: size * rand(0.4, 1.3),
+      ax: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(), w: rand(0.3, 2), r: rand(0, 6), hot: rand(0.3, 1) });
+  }
+}
+// wybuch o sile `power` (promień krateru w m / 5): popycha, rozkręca i rozbija odłamki. Zwraca liczbę rozbitych płyt
+export function blastShards(world, power) {
+  if (!S.burst || S.gather) return 0;
+  const reach = power * 5;
+  let broken = 0;
+  for (const p of plates) {
+    if (p.dead) continue;
+    const c = plateCenter(p, new THREE.Vector3()), d = Math.max(0, c.distanceTo(world) - p.R * 0.75);
+    if (d > reach) continue;
+    const k = 1 - 0.7 * d / reach, dir = c.clone().sub(world).normalize();
+    p.hp -= power * k;
+    if (p.hp <= 0) {
+      p.dead = true; broken++;
+      crumble(c, p.R * 0.75, 26, 6.5, dir.clone().multiplyScalar(6 + power));
+      boom(c, clamp(5 + power, 5, 12), { light: false, color: 0xff6a20, hot: 0xffe0b0, spark: 0xffb060, smoke: false, flash: 0.4 });
+      sfx.explode(c, 4);
+      continue;
+    }
+    p.v.addScaledVector(dir.applyQuaternion(_iq.copy(group.quaternion).invert()), power * 2.2 * k);
+    p.spin += Math.sign(p.spin || 1) * power * 0.03 * k;
+  }
+  for (let i = S.bits.length - 1; i >= 0; i--) {
+    const b = S.bits[i], d = b.p.distanceTo(world) - b.s;
+    if (d > reach) continue;
+    const k = 1 - 0.8 * Math.max(0, d) / reach;
+    _b.subVectors(b.p, world).normalize();
+    if (b.s > 1.6 && b.s < power * 6 * k) {
+      // skała pęka na mniejsze
+      const s = b.s, at = b.p.clone(), v = _b.clone().multiplyScalar(5 + power * 2);
+      S.bits.splice(i, 1);
+      crumble(at, s, 4, s * 0.45, v);
+      continue;
+    }
+    b.v.addScaledVector(_b, (6 + power * 4) * k / Math.max(1, b.s * 0.3)); b.w += rand(0.5, 2) * k; b.hot = Math.max(b.hot, 0.5 * k);
+  }
+  return broken;
+}
+export const shardsLeft = () => { let n = 0; for (const p of plates) if (!p.dead) n++; return n; };
+export const NPLATES = NP;
+// odłamki wracają na miejsce i składają się w planetę
+export const T_GATHER = 3;
+export function startGather() {
+  S.gather = true; S.gt = 0;
+  for (const p of plates) { if (p.dead) { p.dead = false; p.o.copy(p.c).multiplyScalar(rand(200, 400)); } p.rot = ((p.rot + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI; }
+  coreGlow.visible = core.visible = false;
+  sfx.tone({ type: 'sine', f0: 60, f1: 260, gain: 0.5, dur: T_GATHER });
+}
+function gatherUp(dt) {
+  S.gt += dt;
+  const k = Math.exp(-dt * (1.5 + S.gt * 1.6));
+  for (const p of plates) { p.o.multiplyScalar(k); p.rot *= k; }
+  setPlates();
+  for (let i = 0; i < S.bits.length; i++) {
+    const b = S.bits[i];
+    b.p.sub(group.position).multiplyScalar(Math.pow(0.35, dt)).add(group.position); b.s *= Math.pow(0.3, dt);
+    bits.setMatrixAt(i, _m.compose(b.p, _q.setFromAxisAngle(b.ax, b.r), _s.setScalar(b.s)));
+  }
+  bits.instanceMatrix.needsUpdate = true;
 }
 export function endShatter() {
-  S.on = S.burst = S.lifted = false;
+  S.on = S.burst = S.lifted = S.gather = false;
   for (const o of [mesh, crackMesh, core, coreGlow, ringMesh, ring2, bits]) o.visible = false;
 }
