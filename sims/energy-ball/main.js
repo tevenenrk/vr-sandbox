@@ -1659,7 +1659,7 @@ function placeHud() {
     '(im mniej życia, tym szybciej)',
     'Pełne KI → Y = wyższy poziom, trzymaj Y = niższy',
     'Prawy przy czole + SPUST+CHWYT → teleport (KI)',
-    MODE === 'planet' ? 'B → powrót / nowa planeta,  gałki: wojownicy, muzyka' : 'B → powrót,  gałki: obrót / klik: agresja, muzyka',
+    MODE === 'planet' ? 'B → powrót / nowa planeta,  klik LEWEJ gałki: przeciwnicy wł./wył.' : 'B → powrót,  gałki: obrót / klik: agresja, muzyka',
   ]);
   tex.needsUpdate = true;
 }
@@ -2388,7 +2388,7 @@ document.getElementById('room-leave').addEventListener('click', () => { leaveRoo
 // Wojownicy na planecie: ta sama postać co rywal, tylko słaba. Liczbę ustawia gracz (0 = spokój).
 // Naraz do zwarcia idzie najwyżej jeden, a między szarżami jest przerwa.
 // ---------------------------------------------------------------------------
-const MINIONS = [{ n: 0, name: 'brak' }, { n: 2, name: 'dwóch' }, { n: 4, name: 'czterech' }];
+const MINIONS = [{ n: 0, name: 'BEZ PRZECIWNIKÓW' }, { n: 2, name: 'Dwóch przeciwników' }, { n: 4, name: 'Czterech przeciwników' }];
 const MN = { level: 0, pool: [], rushCD: 12, burst: false };
 const minionBtns = [...document.querySelectorAll('#minions button')];
 function dressFoe(e) {
@@ -2417,7 +2417,7 @@ function setMinions(i, announce = true) {
   MN.level = clamp(i, 0, MINIONS.length - 1);
   saveSetting('minions', MN.level);
   minionBtns.forEach((b) => b.classList.toggle('on', +b.dataset.w === MN.level));
-  if (announce) msg(`Wojownicy: ${MINIONS[MN.level].name}`, 1.5);
+  if (announce) msg(MINIONS[MN.level].name, 2);
   if (MODE !== 'planet') return;
   const n = MINIONS[MN.level].n;
   while (MN.pool.length < n) {
@@ -2443,6 +2443,8 @@ function setMinions(i, announce = true) {
     const j = foes.indexOf(e); if (j >= 0) foes.splice(j, 1);
   });
   if (!foes.includes(enemy)) enemy = foes[0] || rival;
+  // spokój od razu: znikają też kule, które już lecą
+  if (!n) { for (const s of eShots) fadeBall(s.ball); eShots.length = 0; P.inMelee = false; }
 }
 if (MODE === 'planet') {
   ctx.mayRush = () => MN.rushCD <= 0 && !P.inMelee && !foes.some(e => e.state === 'rush' || e.state === 'melee');

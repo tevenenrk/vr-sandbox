@@ -76,6 +76,10 @@ Na samych dłoniach (bez kontrolerów): pięść = chwyt, szczypnięcie = spust.
 
 ## Tryb „Mała planeta”
 
+- **Bez przeciwników:** na stronie startowej wybierz „Przeciwnicy: Bez przeciwników” (gra to zapamięta) albo w goglach klikaj lewą gałkę: bez → dwóch → czterech.
+- **Budynki mają konstrukcję z bloków** (`city.js`): trafienie wyrywa dziurę, a jeśli reszta nie utrzyma góry, wieża trzeszczy i wali się w stronę ubytku. Padając, uszkadza sąsiednie budynki.
+- **Gruz** obraca się, trze o grunt, zsuwa i układa w stosy; kolejny wybuch go rozrzuca, a lot przez niego roztrąca.
+
 Planeta ma ok. 160 m promienia, ludzie są twojej wielkości. Można wznieść się ok. 70 m nad powierzchnię. Planeta obraca się pod tobą, gdy lecisz — zawsze jesteś „na górze”, więc całe sterowanie działa tak samo jak w kanionie.
 
 - **Aura przy ziemi** (ręce w dół + oba chwyty): pod tobą rośnie krater, wokół unoszą się głazy (spadają, gdy puścisz).

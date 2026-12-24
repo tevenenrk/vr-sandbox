@@ -578,6 +578,12 @@ export function pillarHit(p, margin, outN) {
   if (outN) outN.copy(h.n).applyQuaternion(planet.quaternion);
   return true;
 }
+// lot przez gruz i ciała wpadające w stosy rozrzucają kawałki
+export function pushRocks(p, v, R) {
+  if (!alive) return;
+  _qi.copy(planet.quaternion).invert();
+  city.pushBodies(planet.worldToLocal(_sp.copy(p)), _sf.copy(v).applyQuaternion(_qi), R);
+}
 // turbo lot przebija budynek na wylot
 export function ram(p, dir) {
   if (!alive) return false;
@@ -719,6 +725,11 @@ export function hitShips(posWorld, r) {
       boom(_v1.clone(), 1.6, { big: true, color: 0xff8a30, hot: 0xffffff, spark: 0xffd090 });
       sfx.explode(_v1, 2);
       _sf.crossVectors(s.axis, s.mesh.position).normalize().multiplyScalar(Math.sign(s.speed) * (R0 + s.alt) * Math.abs(s.speed) * 0.4);
+      // poszycie rozrywa się na blachy, które spadają na planetę
+      for (let k = 0; k < 12; k++) {
+        const v = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).multiplyScalar(14).add(_sf);
+        city.addRubble(s.mesh.position, v, new THREE.Vector3(rand(0.6, 2.2), rand(0.08, 0.2), rand(0.5, 1.6)), k % 3 ? 0xa8b0bc : 0x8a2a3a, { spin: 9, life: 30 });
+      }
       s.wreck = { vel: _sf.clone().addScaledVector(_v2.copy(s.mesh.position).normalize(), -6), smoke: 0 };
       stats.destroyed++;
       return true;
