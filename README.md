@@ -62,6 +62,18 @@ Zmiana poziomu (twoja albo rywala, który przechodzi na wyższą formę przy mni
 
 Na samych dłoniach (bez kontrolerów): pięść = chwyt, szczypnięcie = spust.
 
+## Fizyka, obrona i punkty
+
+- **Bezwładne ciała:** po mocnym ciosie rywal naprawdę leci, koziołkuje, odbija się, zsuwa po zboczach i wbija w skały (`ragdoll.js`), a potem sam wstaje.
+- **Skały** (`rocks.js`): odłamki odbijają się, toczą, zderzają i pękają; lot nisko nad ziemią i wybuchy je rozrzucają.
+- **Głazy z aury:** ładując aurę przy ziemi, unosisz głazy. Puść, patrząc na rywala, a polecą w niego.
+- **Lot z bezwładnością:** po puszczeniu spustów chwilę szybujesz, w turbo zakręty są szersze. Turbo w ścianę kanionu wybija w niej wyrwę.
+- **Unik:** szarpnięcie lewej gałki (na komputerze strzałki). Odskok w tył kończy zwarcie.
+- **Kontra:** unik albo blok w ostatniej chwili oszałamia rywala i przez chwilę twój cios jest 1,5× mocniejszy i nie do zablokowania.
+- **Odbijanie kul:** pięścią (mocniej) albo blokiem. Rywal też czasem uchyla się przed twoimi — im trudniejszy, tym częściej.
+- **Seria i wynik** na nadgarstku: kolejne trafienia podbijają mnożnik, rekord zapisuje przeglądarka (osobno dla kanionu i planety).
+- Gdy gogle nie nadążają, gra sama zmniejsza ilość dymu, iskier i drobnych skał.
+
 ## Tryb „Mała planeta”
 
 Planeta ma ok. 160 m promienia, ludzie są twojej wielkości. Można wznieść się ok. 70 m nad powierzchnię. Planeta obraca się pod tobą, gdy lecisz — zawsze jesteś „na górze”, więc całe sterowanie działa tak samo jak w kanionie.

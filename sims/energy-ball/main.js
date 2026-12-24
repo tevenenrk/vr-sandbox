@@ -11,6 +11,9 @@
 //   • ciosy są animowane i nie da się ich zadawać szybciej niż trwa animacja
 //   • X / A → blok ręką (trzymaj ją tam, skąd leci cios)
 //   • oba spusty z rękami w górze, puść ruchem w dół → młot
+// Obrona: szarpnięcie lewej gałki → unik (przez ułamek sekundy nic cię nie trafi).
+//   Unik albo blok w ostatniej chwili wytrąca rywala z rytmu: chwila zwolnienia i kontra ×1,5.
+//   Nadlatującą kulę można odbić pięścią albo blokiem. Głazy uniesione aurą lecą w rywala, na którego patrzysz.
 // Paski: życie, stamina (zużywają ją ataki i lot), KI (ładuje je tylko aura — szybciej przy małym życiu).
 // Pełne KI → Y = wyższy poziom (mocniejsze ciosy, szybciej spada stamina). Przytrzymaj Y → niższy poziom.
 
@@ -26,6 +29,7 @@ import * as canyonWorld from './world.js';
 import * as planetWorld from './planet.js';
 import { Avatar } from './avatar.js';
 import { Enemy, AGGR, setEnemyWorld } from './enemy.js';
+import { popup, popDamage, dust, airRing, updateJuice, rotateJuice, tuneQuality } from './juice.js';
 
 // tryb: kanion (domyślnie) albo mała planeta (?mode=planet)
 const MODE = new URLSearchParams(location.search).get('mode') === 'planet' ? 'planet' : 'canyon';
@@ -228,10 +232,26 @@ function computeHands() {
 // ---------------------------------------------------------------------------
 const P = {
   hp: 100, maxHp: 100, sta: 100, maxSta: 100, exhausted: false, lastAct: 9, ki: 0, form: 0, inMelee: false,
-  flash: 0, flashColor: new THREE.Color(1, 0, 0), msg: '', msgT: 0, hitStop: 0, slowmo: 0,
+  flash: 0, flashColor: new THREE.Color(1, 0, 0), msg: '', msgT: 0, hitStop: 0, slowmo: 0, ts: 1, counterT: 0,
 };
 const stats = { hits: 0, shots: 0, kos: 0, craters: 0 };
 function msg(text, time = 1.6) { P.msg = text; P.msgT = time; }
+// --- punktacja: seria trafień podbija mnożnik, rekord zapisuje przeglądarka ---
+const SC = { v: 0, combo: 0, t: 0, best: loadSetting('best_' + MODE, 0) };
+const COMBO_TXT = { 5: 'DOBRZE!', 10: 'ŚWIETNIE!', 20: 'SZALEŃSTWO!', 35: 'NIEPOWSTRZYMANY!', 50: 'LEGENDA!' };
+function addScore(x) { SC.v += Math.round(x); if (SC.v > SC.best) SC.best = SC.v; }
+function scoreHit(e, d) {
+  if (d < 0.5) return;
+  popDamage(e, d, _v3.copy(e.headW).addScaledVector(UP, 0.32));
+  if (d >= 2) { SC.combo++; SC.t = 4; const txt = COMBO_TXT[SC.combo]; if (txt) { msg(`${txt}  seria ×${SC.combo}`, 1.4); sfx.ding(); } }
+  addScore(d * 10 * (1 + Math.min(SC.combo, 40) * 0.08));
+}
+function endCombo() { SC.combo = 0; SC.t = 0; saveSetting('best_' + MODE, SC.best); }
+// po idealnym bloku lub uniku: krótkie okno na wzmocniony cios, którego rywal nie zablokuje
+function openCounter(text) {
+  P.counterT = 1.7; P.slowmo = Math.max(P.slowmo, 0.55); P.sta = Math.min(P.maxSta, P.sta + 12);
+  msg(text, 1.3); sfx.ding(); pulseAll(0.7, 90); addScore(100);
+}
 const dmgMul = () => CFG.dmgMul[P.form];
 const staMul = () => CFG.staMul[P.form];
 const sizeMul = () => CFG.sizeMul[P.form];
@@ -246,7 +266,7 @@ function spend(cost) {
 
 const aura = new Aura(W.debrisGeo, W.debrisMat);
 const avatar = new Avatar();
-const FLY = { speed: 0, dir: new THREE.Vector3(0, 0, -1), want: false, turbo: false, prevBoth: false, lastTap: -9 };
+const FLY = { speed: 0, vel: new THREE.Vector3(), dust: 0, smashCD: 0, dir: new THREE.Vector3(0, 0, -1), want: false, turbo: false, prevBoth: false, lastTap: -9 };
 const speedLines = new SpeedLines();
 
 function addKi(x) {
@@ -291,7 +311,9 @@ function transform(n, head = F.head) {
   }
 }
 function hurtPlayer(dmg) {
+  if (DASH.inv > 0) return;
   P.hp -= dmg;
+  endCombo();
   P.flash = 0.7; P.flashColor.setHex(0xff2020);
   sfx.hurt();
   pulseAll(1, 180);
@@ -300,7 +322,8 @@ function hurtPlayer(dmg) {
     P.ki = 0;
     if (net.connected) send({ t: 'ko' });
     PK.v.set(0, 0, 0);
-    msg('Padłeś! Wracasz na start', 2.5);
+    msg(`Padłeś! Wynik ${SC.v}${SC.v > 0 && SC.v >= SC.best ? ' — REKORD!' : `, rekord ${SC.best}`}`, 4);
+    SC.v = 0;
     if (enemy.state === 'melee') enemy.leaveMelee(ctx);
     resetRig();
   } else msg('Trafiony!', 0.8);
@@ -320,7 +343,7 @@ function handZone(st) {
   return _v3.dot(F.right) < 0 ? 'left' : 'right';
 }
 // liczniki zdarzeń (do trybu treningu)
-const EV = { small: 0, kame: 0, giant: 0, flyTime: 0, turbo: 0, level: 0, tp: 0, tpStrike: 0, melee: 0, strong: 0, block: 0, hammer: 0, struggle: 0, bothTrig: 0 };
+const EV = { small: 0, kame: 0, giant: 0, flyTime: 0, turbo: 0, level: 0, tp: 0, tpStrike: 0, dodge: 0, melee: 0, strong: 0, block: 0, hammer: 0, struggle: 0, bothTrig: 0 };
 
 // ---------------------------------------------------------------------------
 // Przeciwnik i kontekst dla jego AI
@@ -341,6 +364,13 @@ const ctx = {
     return inputs.some(st => st.blocking && st.blockZone === zone);
   },
   onBlocked(point) {
+    // blok podniesiony w ostatniej chwili
+    if (!net.connected && inputs.some(st => st.blocking && st.blockT < 0.3)) {
+      sfx.block(point); meleeSpark(point, 1, 0xfff0a0); EV.block++; blockFlash = 1.4;
+      enemy.stagger(1.5);
+      openCounter('IDEALNY BLOK!');
+      return;
+    }
     sfx.block(point);
     meleeSpark(point, 0.5, 0xbfe8ff);
     EV.block++;
@@ -369,7 +399,8 @@ const ctx = {
   announce(text) { if (P.msgT <= 0.3) msg(text, 0.7); },
   onSlam(point, speed) { pulseAll(Math.min(1, speed / 30), 150); },
 };
-rival.onKO = () => { stats.kos++; P.inMelee = false; P.slowmo = 1.2; msg('NOKAUT!', 2.5); };
+rival.onDamage = (d) => scoreHit(rival, d);
+rival.onKO = () => { stats.kos++; addScore(500 * rival.level); P.inMelee = false; P.slowmo = 1.2; msg('NOKAUT!', 2.5); };
 
 // ---------------------------------------------------------------------------
 // Ataki energią
@@ -969,7 +1000,8 @@ function resolveStrike(cur) {
   const c = cur.c, dm = dmgMul();
   const strong = cur.style === 'power' || cur.style === 'round' || cur.style === 'hammer';
   const hitPos = (cur.zone === 'fold' || (cur.zone === 'straight' && cur.style !== 'jab')) ? enemy.chestW.clone() : enemy.headW.clone();
-  const bh = cur.style !== 'hammer' ? enemy.blocksHit(c, P.form) : false;
+  const counter = P.counterT > 0; P.counterT = 0;
+  const bh = cur.style !== 'hammer' && !counter ? enemy.blocksHit(c, P.form) : false;
   if (bh === 'pierced') msg('Przebiłeś blok!', 1);
   if (bh === true) {
     sfx.block(hitPos); hitSpark(hitPos, 0.3, 0xffd0a0); msg('Rywal zablokował', 0.8);
@@ -981,7 +1013,8 @@ function resolveStrike(cur) {
   const juggle = enemy.state !== 'melee';
   // siła: słaby (krótka reakcja), średni (odrzut na kilka metrów), mocny (wyrzut)
   const tier = (c >= 0.7 || cur.style === 'hammer' || cur.forceLaunch) ? 'strong' : c >= 0.35 ? 'medium' : 'weak';
-  const dmg = cur.S.dmg * (0.6 + c * 0.8) * dm;
+  const dmg = cur.S.dmg * (0.6 + c * 0.8) * dm * (counter ? 1.5 : 1);
+  if (counter) popup('KONTRA!', _v2.copy(enemy.headW).addScaledVector(UP, 0.6), '#7fe8ff', 1.2);
   let launch = null;
   if (cur.forceLaunch) launch = cur.forceLaunch;
   else if (tier === 'strong' || (juggle && c >= 0.3)) {
@@ -1028,7 +1061,7 @@ function updateCombat(dt) {
   // dwa szybkie kliknięcia obu spustów → turbo lot (na komputerze także Shift)
   if (bothTrig && !FLY.prevBoth) {
     const now = clock.elapsedTime;
-    if (now - FLY.lastTap < 0.5 && FLY.want) { FLY.turbo = true; EV.turbo++; sfx.fire(0.4); msg('TURBO!', 0.8); }
+    if (now - FLY.lastTap < 0.5 && FLY.want) { FLY.turbo = true; EV.turbo++; sfx.fire(0.4); msg('TURBO!', 0.8); airRing(_v1.copy(F.head).addScaledVector(FLY.dir, 3), FLY.dir, 2.6); }
     EV.bothTrig++;
     FLY.lastTap = now;
   }
@@ -1062,6 +1095,7 @@ function updateCombat(dt) {
     } else st.kickC = -1;
     st.blocking = st.blk && st.valid;
     st.blockZone = st.blocking ? handZone(st) : null;
+    st.blockT = st.blocking && st.pBlk ? st.blockT + dt : 0;
     if (st.blocking && !st.pBlk) sfx.shieldUp();
     st.pBlk = st.blocking;
     if (st.kick.t >= 0) { st.kick.t += dt; if (st.kick.t > st.kick.dur) st.kick.t = -1; }
@@ -1123,30 +1157,44 @@ function moveRig(dt) {
     FLY.dir.lerp(_v1.normalize(), 1 - Math.exp(-dt * 6)).normalize();
   }
   const target = want ? (P.exhausted ? 4 : CFG.flySpeeds[P.form] * (FLY.turbo ? 2.6 : 1)) : 0;
-  FLY.speed += (target - FLY.speed) * (1 - Math.exp(-dt * (want ? 2.5 : 4)));
+  // prawdziwa bezwładność: prędkość goni kierunek, w turbo zakręty są szersze, po puszczeniu szybujesz
+  const V = FLY.vel, v0 = V.length();
+  if (v0 > FLY.speed + 0.01) V.multiplyScalar(FLY.speed / v0);     // ktoś z zewnątrz wyhamował lot
+  V.lerp(_v3.copy(FLY.dir).multiplyScalar(target), 1 - Math.exp(-dt * (want ? (FLY.turbo ? 2.1 : 3.2) : 2.3)));
+  if (!want && V.lengthSq() < 0.03) V.set(0, 0, 0);
+  FLY.smashCD -= dt;
   if (want) EV.flyTime += dt;
+  FLY.speed = V.length();
   if (FLY.speed > 0.01) {
-    const step = _v2.copy(FLY.dir).multiplyScalar(FLY.speed * dt);
+    const step = _v2.copy(V).multiplyScalar(dt);
     const nx = F.head.x + step.x, nz = F.head.z + step.z, ny = F.head.y + step.y;
     const g = W.heightAt(nx, nz);
     if (g > ny - 0.4) {
-      const climb = g - (ny - 0.4);
-      if (climb < 1.2) step.y += climb;               // łagodne zbocze — wznieś się
-      else { step.x = 0; step.z = 0; FLY.speed *= 0.6; } // ściana — stop
+      W.normalAt(nx, nz, _n);
+      const climb = g - (ny - 0.4), into = -V.dot(_n);
+      if (_n.y < 0.6 && into > 20 && FLY.turbo && FLY.smashCD <= 0) rockSmash(_v3.set(nx, ny, nz), _n);
+      else if (into > 0) V.addScaledVector(_n, into);               // ślizg wzdłuż zbocza
+      step.copy(V).multiplyScalar(dt);
+      if (climb < 1.2) step.y += climb; else { step.x = 0; step.z = 0; }
     }
     if (MODE === 'planet') {
       // turbo przebija budynki, zwykły lot ślizga się po ścianach
       _v3.set(nx, ny - 0.5, nz);
       if (FLY.turbo && FLY.speed > 14) {
-        if (W.ram(_v3, FLY.dir)) {
-          boom(_v3.clone().addScaledVector(FLY.dir, 3), 0.9, { light: false, color: 0xc8a070, hot: 0xffe0b0, spark: 0xffd090, fire: false, flash: 0.3 });
-          sfx.explode(_v3, 1.6); pulseAll(1, 180); P.hitStop = Math.max(P.hitStop, 0.05); FLY.speed *= 0.8;
+        const dir = _v1.copy(V).normalize().clone();
+        if (W.ram(_v3, dir)) {
+          boom(_v3.clone().addScaledVector(dir, 3), 0.9, { light: false, color: 0xc8a070, hot: 0xffe0b0, spark: 0xffd090, fire: false, flash: 0.3 });
+          sfx.explode(_v3, 1.6); pulseAll(1, 180); P.hitStop = Math.max(P.hitStop, 0.05); V.multiplyScalar(0.8);
         }
       } else if (W.pillarHit(_v3, 0.5, _n) && !W.pillarHit(_v1.set(F.head.x, F.head.y - 0.5, F.head.z), 0.45, new THREE.Vector3())) {
         W.pillarHit(_v3, 0.5, _n);
-        step.addScaledVector(_n, -Math.min(0, step.dot(_n)));
+        const into = Math.min(0, V.dot(_n)); V.addScaledVector(_n, -into); step.addScaledVector(_n, -Math.min(0, step.dot(_n)));
       }
-    } else if (W.pillarHit(_v3.set(nx, ny - 0.5, nz), 0.4, _n)) { step.x = 0; step.z = 0; }
+    } else if (W.pillarHit(_v3.set(nx, ny - 0.5, nz), 0.4, _n)) {
+      if (FLY.turbo && -V.dot(_n) > 20 && FLY.smashCD <= 0) rockSmash(_v3, _n, true);
+      V.addScaledVector(_n, -Math.min(0, V.dot(_n))); step.copy(V).multiplyScalar(dt);
+    }
+    FLY.speed = V.length();
     rig.position.add(step);
     const r = Math.hypot(rig.position.x, rig.position.z);
     if (r > W.ARENA_RADIUS - 3) { rig.position.x *= (W.ARENA_RADIUS - 3) / r; rig.position.z *= (W.ARENA_RADIUS - 3) / r; }
@@ -1154,8 +1202,67 @@ function moveRig(dt) {
     camera.getWorldPosition(_v1);
     const g2 = W.heightAt(_v1.x, _v1.z);
     if (_v1.y < g2 + 0.4) rig.position.y += g2 + 0.4 - _v1.y;
+    // niski, szybki lot wzbija kurz i roztrąca głazy
+    const low = _v1.y - g2;
+    if (low < 7 && FLY.speed > 8 && state.xrMode !== 'ar') {
+      FLY.dust += dt * FLY.speed * 1.6 * state.q;
+      while (FLY.dust > 1) {
+        FLY.dust -= 1;
+        const sd = Math.random() < 0.5 ? -1 : 1;
+        _v3.copy(_v1).addScaledVector(V, -0.05 - Math.random() * 0.08).addScaledVector(F.right, sd * rand(0.5, 1.4)); _v3.y = g2 + 0.25;
+        dust(_v3, _v2.copy(V).multiplyScalar(0.12).addScaledVector(F.right, sd * rand(2, 5)).addScaledVector(UP, rand(0.8, 2.6)), rand(0.8, 1.7) * (1 - low / 10), rand(0.9, 1.8), MODE === 'planet' ? [0.6, 0.6, 0.5] : undefined, 0.38);
+      }
+    }
+    if (W.pushRocks) W.pushRocks(_v3.copy(_v1).addScaledVector(UP, -0.7), V, 0.9);
   }
   sfx.wind(FLY.speed);
+}
+// turbo w skałę: wyrwa w ścianie i odbicie (bez obrażeń)
+function rockSmash(p, n, pillar = false) {
+  FLY.smashCD = 0.8;
+  const pt = p.clone().addScaledVector(n, -0.5), nn = n.clone(), k = FLY.vel.length();
+  if (pillar) { W.wallDecal(pt, nn, 2.4); W.spawnDebris(pt, 2, nn); } else netImpact(pt, 1.6);
+  boom(pt.addScaledVector(nn, -1.5), 0.7, { light: false, color: 0xc8a070, hot: 0xffe0b0, spark: 0xffd090, fire: false, flash: 0.3 });
+  sfx.explode(pt, 1.4); pulseAll(1, 200); P.hitStop = Math.max(P.hitStop, 0.06);
+  FLY.vel.addScaledVector(nn, -FLY.vel.dot(nn)).multiplyScalar(0.5).addScaledVector(nn, k * 0.25);
+  FLY.turbo = false;
+}
+
+// ---------------------------------------------------------------------------
+// Unik: szarpnięcie lewej gałki (na komputerze strzałki) — szybki doskok w bok, w tył albo w przód
+// ---------------------------------------------------------------------------
+const DASH = { t: 0, v: new THREE.Vector3(), cd: 0, inv: 0, latch: false };
+function startDash(x, z) {
+  if (DASH.cd > 0 || TP.aiming || BS.active || K.mode === 'struggle' || state.xrMode === 'ar') return;
+  if (!spend(9)) return;
+  DASH.v.copy(F.right).multiplyScalar(x).addScaledVector(F.fwdFlat, -z).normalize();
+  DASH.t = 0.24; DASH.cd = 0.45; DASH.inv = 0.34;
+  EV.dodge++;
+  sfx.whoosh(1); pulseAll(0.35, 50);
+  airRing(_v1.copy(F.head).addScaledVector(DASH.v, 1.6).addScaledVector(UP, -0.4), DASH.v, 1.3);
+  // idealny: rywal już uderza albo kula jest tuż obok
+  const A = enemy.attack;
+  const blow = enemy.state === 'melee' && A && !A.struck && A.t / A.dur > 0.4;
+  const ball = eShots.some(s => { _v1.subVectors(F.head, s.ball.group.position); const d = _v1.length(); return d < 7 && _v1.dot(s.vel) > 0 && d / s.vel.length() < 0.5; });
+  if (blow) enemy.stagger(1.5);
+  if (blow || ball) openCounter('IDEALNY UNIK!');
+  else if (P.inMelee && z > 0.6 && enemy.state === 'melee') enemy.leaveMelee(ctx);      // odskok w tył kończy zwarcie
+}
+function updateDash(dt) {
+  DASH.cd -= dt; DASH.inv = Math.max(0, DASH.inv - dt);
+  let x = 0, z = 0;
+  if (renderer.xr.isPresenting) { const gp = side('left').gamepad; if (gp && gp.axes.length >= 4 && !TP.aiming) { x = gp.axes[2]; z = gp.axes[3]; } }
+  else { x = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0); z = (keys.ArrowDown ? 1 : 0) - (keys.ArrowUp ? 1 : 0); }
+  const m = Math.hypot(x, z);
+  if (m > 0.75 && !DASH.latch) { DASH.latch = true; startDash(x / m, z / m); } else if (m < 0.35) DASH.latch = false;
+  if (DASH.t <= 0) return;
+  const k = Math.min(dt, DASH.t); DASH.t -= dt;
+  _v2.copy(DASH.v).multiplyScalar(k * 17);
+  _v1.copy(F.head).add(_v2);
+  const g = W.heightAt(_v1.x, _v1.z);
+  if (g > _v1.y + 0.8 || W.pillarHit(_v3.copy(_v1).addScaledVector(UP, -0.5), 0.4, _n)) { DASH.t = 0; return; }
+  rig.position.add(_v2);
+  if (_v1.y < g + 0.5) rig.position.y += g + 0.5 - _v1.y;
 }
 function updateButtonsXR() {
   for (const st of inputs) {
@@ -1224,6 +1331,7 @@ function detonate(p, pos, surface) {
   netBoom(p, pos, size, red, floor);
   if (size > 0.8) P.hitStop = Math.max(P.hitStop, Math.min(0.12, size * 0.03));
   sfx.explode(pos, size);
+  if (W.blastRocks) W.blastRocks(pos, 4 + size * 5, 6 + size * 5);
   pulseAll(Math.min(1, 0.2 + size * 0.15), 80 + size * 60);
   for (const t of targets) {
     if (t.alive && t.group.position.distanceTo(pos) < blast + t.radius) { t.destroy(pos); stats.hits++; }
@@ -1246,6 +1354,15 @@ function updateProjectiles(dt, t) {
     p.ball.update(dt, t);
     const r = p.ball.radius;
     let done = false;
+    // rywal widzi kulę i czasem robi unik (raz na pocisk, im trudniejszy, tym częściej)
+    if (p.kind !== 'giant' && !p.path) for (const e of foes) {
+      if (p.seen === e || e.state !== 'fly' || (e.trainProfile && !e.minion)) continue;
+      _v1.subVectors(e.chestW, pos);
+      const sp = p.vel.length(), along = _v1.dot(p.vel) / sp;
+      if (along < 0 || along / sp > 0.5 || _v2.copy(_v1).addScaledVector(p.vel, -along / sp).length() > 1.4) continue;
+      p.seen = e;
+      if (Math.random() < (e.A.dodge || 0) && e.evade(_v2.crossVectors(p.vel, UP).normalize().multiplyScalar(Math.random() < 0.5 ? -1 : 1))) { sfx.whoosh(0.7); popup('unik', _v3.copy(e.headW).addScaledVector(UP, 0.4), '#c8d8ff', 0.8); }
+    }
 
     const hitE = foes.find(e => e.hittable && pos.distanceTo(e.chestW) < e.radius + r);
     if (hitE && hitE.minion && p.kind === 'giant') {
@@ -1329,6 +1446,16 @@ function updateProjectiles(dt, t) {
       const dir = back.hittable ? _v1.subVectors(back.chestW, pos).normalize().clone() : s.vel.clone().negate().normalize();
       projectiles.push({ kind: 'small', ball: s.ball, vel: dir.multiplyScalar(22), charge: 0.7, age: 0, origin: pos.clone(), prev: new THREE.Vector3() });
       sfx.block(pos); hitSpark(pos, 0.4, 0xffd0d0); msg('Odbite!', 1);
+      eShots.splice(i, 1);
+      continue;
+    }
+    const pc = SK.cur;
+    if (pc && pc.kind === 'punch' && pc.t > pc.S.hit * 0.3 && pc.t < pc.S.hit + 0.14 && pos.distanceTo(F.head) < 2) {
+      const back = s.owner && s.owner.hittable ? s.owner : enemy;
+      const dir = back.hittable ? _v1.subVectors(back.chestW, pos).normalize().clone() : pc.st.aim.clone();
+      projectiles.push({ kind: 'small', ball: s.ball, vel: dir.multiplyScalar(34), charge: 1, age: 0, origin: pos.clone(), prev: new THREE.Vector3(), seen: back });
+      sfx.punch(0.9, pos); hitSpark(pos, 0.5, 0xffe0a0); pulse(pc.st, 1, 120); P.hitStop = 0.07;
+      popup('ODBITA!', _v2.copy(pos), '#ffe07a', 1); addScore(150);
       eShots.splice(i, 1);
       continue;
     }
@@ -1456,7 +1583,7 @@ const hud = (() => {
     g.fillStyle = '#10131c'; g.font = 'bold 24px system-ui, sans-serif'; g.fillText(label, 26, y + 26);
   }
   function draw() {
-    const key = `${inSpace() ? W.shardCount() : ''}${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed + '|' + stats.kos : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${P.msgT > 0 ? P.msg : ''}`;
+    const key = `${inSpace() ? W.shardCount() : ''}${MODE === 'planet' ? W.stats.buildings + '|' + W.stats.people + '|' + W.stats.ships + '|' + W.stats.destroyed + '|' + stats.kos : ''}|${Math.round(P.hp)}|${Math.round(P.sta)}|${P.exhausted}|${Math.round(P.ki * 100)}|${P.form}|${Math.round(enemy.hp)}|${P.inMelee}|${BS.active ? Math.round(BS.u * 50) : -1}|${enemy.aggr}|${SC.combo}|${SC.v}|${P.msgT > 0 ? P.msg : ''}`;
     if (key === last) return;
     last = key;
     g.clearRect(0, 0, 512, 256);
@@ -1473,13 +1600,17 @@ const hud = (() => {
     g.fillStyle = '#ffcf7a'; g.font = 'bold 24px system-ui, sans-serif';
     if (MODE === 'planet') g.fillText(`Poz. ${P.form}   Statki: ${W.stats.ships}   Zniszczone: ${W.stats.destroyed}   KO: ${stats.kos}`, 18, 178);
     else g.fillText(`Poz. ${P.form}  KO: ${stats.kos}  ${AGGR[enemy.aggr].name}${P.inMelee ? '  ⚔' : ''}`, 18, 178);
+    if (!BS.active) {
+      g.fillStyle = SC.combo >= 10 ? '#ff8a3a' : SC.combo > 1 ? '#fff07a' : '#9fb0c8'; g.font = 'bold 22px system-ui, sans-serif';
+      g.fillText(`${SC.combo > 1 ? `SERIA ×${SC.combo}   ` : ''}WYNIK ${SC.v}   REKORD ${SC.best}`, 18, 205);
+    }
     if (BS.active) {
       // pasek pojedynku: niebieski = ty, czerwony = rywal
       g.fillStyle = '#ff3a3a'; g.fillRect(16, 196, 480, 22);
       g.fillStyle = '#3aa8ff'; g.fillRect(16, 196, 480 * BS.u, 22);
       g.fillStyle = '#ffffff'; g.fillRect(16 + 480 * BS.u - 3, 192, 6, 30);
     }
-    if (P.msgT > 0) { g.fillStyle = '#ffffff'; g.font = 'bold 26px system-ui, sans-serif'; g.fillText(P.msg, 18, BS.active ? 246 : 232); }
+    if (P.msgT > 0) { g.fillStyle = '#ffffff'; g.font = 'bold 26px system-ui, sans-serif'; g.fillText(P.msg, 18, BS.active ? 246 : 238, 476); }
     tex.needsUpdate = true;
   }
   return { sprite, draw };
@@ -1517,8 +1648,8 @@ function placeHud() {
     'Oba spusty → lot,  2× szybko → TURBO',
   ]);
   sec(390, 'Walka wręcz — tylko ręce i nogi', [
-    'Spust → pięść,  chwyt → kopnięcie',
-    'Trzymaj dłużej = mocniejszy cios (inny ruch)',
+    'Spust → pięść, chwyt → kopnięcie (dłużej = mocniej)',
+    'Lewa gałka → UNIK;  w ostatniej chwili = KONTRA',
     'Ręka nad nim = z góry, pod nim = podbródkowy',
     'X / A → blok: ręka tam, skąd leci cios',
     'Oba spusty w górze, puść w dół → młot',
@@ -1602,7 +1733,7 @@ if (btnTrain) btnTrain.addEventListener('click', async () => {
   else { overlay.style.display = 'none'; startTraining(); }
 });
 
-const DESK_HELP = 'Podgląd: lewa ręka <kbd>Q</kbd> spust, <kbd>A</kbd> chwyt, <kbd>Z</kbd> blok; prawa <kbd>E</kbd>, <kbd>D</kbd>, <kbd>C</kbd>. Pozy: <kbd>1</kbd> dłonie razem, <kbd>2</kbd> w górę, <kbd>3</kbd> w dół. <kbd>Spacja</kbd> fala, <kbd>T</kbd> poziom (przytrzymaj = niżej), <kbd>R</kbd> powrót, mysz — rozglądanie.';
+const DESK_HELP = 'Podgląd: lewa ręka <kbd>Q</kbd> spust, <kbd>A</kbd> chwyt, <kbd>Z</kbd> blok; prawa <kbd>E</kbd>, <kbd>D</kbd>, <kbd>C</kbd>. Pozy: <kbd>1</kbd> dłonie razem, <kbd>2</kbd> w górę, <kbd>3</kbd> w dół. <kbd>Spacja</kbd> fala, <kbd>T</kbd> poziom (przytrzymaj = niżej), <kbd>R</kbd> powrót, strzałki — unik, mysz — rozglądanie.';
 (async () => {
   if (!('xr' in navigator)) { info.innerHTML = 'Ta przeglądarka nie obsługuje WebXR.<br>' + DESK_HELP; return; }
   const [vr, ar] = await Promise.all([
@@ -1965,6 +2096,7 @@ const STEPS = [
     setup() { P.ki = 1; }, done: () => evd('tpStrike') >= 1 },
   { t: 'Blok', d: 'Rywal atakuje powoli — czerwony znacznik pokazuje skąd.\nTrzymaj X (lewa) lub A (prawa) z ręką w tej ćwiartce:\nnad głową, z boku albo nisko. Zablokuj 3 ciosy.',
     setup() { enemy.setTraining('attacker'); if (enemy.state !== 'melee') placeEnemyAhead(6, 0); }, done: () => evd('block') >= 3 },
+  { t: 'Unik i kontra', d: 'Szarpnij LEWĄ GAŁKĘ w bok — unik.\nUnik albo blok w ostatniej chwili oszołomi rywala:\noddaj mocniej! Zrób 2 uniki.', done: () => evd('dodge') >= 2 },
   { t: 'Młot', d: 'Przytrzymaj oba SPUSTY z rękami nad głową,\npotem szybko opuść ręce i puść.',
     setup() { enemy.setTraining('dummy'); if (enemy.state !== 'melee') placeEnemyAhead(6, 0); }, done: () => evd('hammer') >= 1 },
   { t: 'Pojedynek fal', d: 'Odsuń się od rywala (min. 6 m), patrz na niego\ni naładuj falę — rywal też ładuje. Po puszczeniu\nKLIKAJ SPUST jak najszybciej!',
@@ -2291,11 +2423,13 @@ function setMinions(i, announce = true) {
   while (MN.pool.length < n) {
     const e = new Enemy({ minion: true });
     e.state = 'gone'; e.root.visible = false; e.wait = 1.5 + MN.pool.length * 2.5; e.fresh = true;
+    e.onDamage = (d) => { if (!MN.sweeping) scoreHit(e, d); };
     e.onKO = () => {
       stats.kos++;
       P.slowmo = Math.max(P.slowmo, 0.35);
       if (enemy === e) P.inMelee = false;
       e.wait = rand(12, 20);
+      if (!MN.sweeping) addScore(200);
       msg('Wojownik pokonany!', 1.2);
     };
     dressFoe(e);
@@ -2334,7 +2468,7 @@ function updateMinions(dt, t) {
       _v1.subVectors(e.pos, F.head).setY(0).normalize().multiplyScalar(30).addScaledVector(UP, 14);
       const dir = _v1.clone();
       if (e.state === 'melee') ctx.meleeEnd();
-      e.damage(1e4); e.vel.copy(dir); e.spinRandom(6);
+      MN.sweeping = true; e.damage(1e4); MN.sweeping = false; e.vel.copy(dir); e.newSpin = true;
     }
     e.update(dt, t, ctx);
     // za daleko (odleciał za horyzont albo gracz uciekł) → wraca w pobliże
@@ -2372,6 +2506,8 @@ function recenterWorld() {
     rot(e.pos); rot(e.wp); rot(e.lastPos); e.vel.applyQuaternion(q);
     if (e.pendingLaunch) e.pendingLaunch.v.applyQuaternion(q);
     if (e.wallN) e.wallN.applyQuaternion(q);
+    rot(e.ragPos); rot(e.pinTo); e.ragVel.applyQuaternion(q);
+    if (e.rag.on) e.rag.transform(rot, q);
     if (e.state !== 'fly' && e.state !== 'rush' && e.state !== 'melee') e.root.quaternion.premultiply(q);
   }
   for (const B of beams) { rot(B.beam.tail); rot(B.beam.head); }
@@ -2379,6 +2515,8 @@ function recenterWorld() {
   for (const b of fading) rot(b.group.position);
   for (const b of [K.kame, K.giant, side('left').ball, side('right').ball]) if (b) rot(b.group.position);
   rot(boomLight.position);
+  rotateJuice(rot, q);
+  FLY.vel.applyQuaternion(q);
   computeHead();
 }
 // po odrodzeniu planety gracz mógł zostać w miejscu jej wnętrza albo daleko w kosmosie
@@ -2461,14 +2599,41 @@ function cutsceneFrame(realDt) {
   renderer.render(scene, camera);
 }
 
+// głazy uniesione aurą: cel = rywal, na którego patrzysz
+function throwTarget() {
+  let best = null, ba = 0.6;
+  for (const e of foes) {
+    if (!e.hittable) continue;
+    _v1.subVectors(e.chestW, F.head);
+    const d = _v1.length(), a = _v1.angleTo(F.fwd);
+    if (d < 70 && a < ba) { ba = a; best = e; }
+  }
+  return best && best.chestW;
+}
+function rocksVsFoes() {
+  for (const e of foes) {
+    if (!e.hittable) continue;
+    if (W.pushRocks && (e.rag.on || e.state === 'rush')) W.pushRocks(e.pos, e.vel, 0.5);
+    const k = W.rockHit && W.rockHit(e.chestW, 0.6);
+    if (!k) continue;
+    const dir = k.v.clone().normalize();
+    hitSpark(e.chestW, 0.4, 0xffd090); sfx.punch(0.8, e.chestW);
+    W.spawnDebris(e.chestW.clone(), 0.4, dir.clone().negate());
+    e.hitByBall((4 + Math.min(1.2, k.s) * 12) * dmgMul(), dir, k.s > 0.6, ctx);
+  }
+}
 let gameTime = 0;
 function frame() {
   if (CS.active) { cutsceneFrame(Math.min(clock.getDelta(), 0.05)); return; }
   const realDt = Math.min(clock.getDelta(), 0.05);
   // zamrożenie przy trafieniu i krótkie spowolnienie po mocnym ciosie
-  let scale = 1;
-  if (P.hitStop > 0) { P.hitStop -= realDt; scale = 0.06; }
-  else if (P.slowmo > 0) { P.slowmo -= realDt; scale = 0.35; }
+  let scale;
+  if (P.slowmo > 0) P.slowmo -= realDt;
+  P.ts += ((P.slowmo > 0 ? 0.32 : 1) - P.ts) * (1 - Math.exp(-realDt * (P.slowmo > 0 ? 30 : 6))); // czas wraca płynnie
+  if (P.hitStop > 0) { P.hitStop -= realDt; scale = 0.06; } else scale = P.ts;
+  tuneQuality(realDt);
+  P.counterT = Math.max(0, P.counterT - realDt);
+  if (SC.combo && (SC.t -= realDt * scale) <= 0) endCombo();
   const dt = realDt * scale;
   gameTime += dt;
   const t = gameTime;
@@ -2483,6 +2648,7 @@ function frame() {
   updateTeleport(realDt);
   updateKi(dt);
   updateCombat(dt);
+  updateDash(realDt);
   moveRig(dt);
   if (MODE === 'planet') { spaceCollide(); recenterWorld(); }
   if (xr) updateButtonsXR();
@@ -2509,10 +2675,12 @@ function frame() {
   else {
     updateMinions(dt, t);
     keepAbovePlanet();
-    W.auraTick(F.head, dt, aura.level, aura.powering);
+    W.auraTick(F.head, dt, aura.level, aura.powering, throwTarget());
     const dtxt = W.destructionText();
     if (dtxt) msg(dtxt, 0.3);
   }
+  if (W.auraRocks && state.xrMode !== 'ar') W.auraRocks(F.head, dt, aura.powering, throwTarget());
+  rocksVsFoes();
   updatePlayerKnock(dt);
   updateRemote(dt, t);
   if (net.connected) sendPose(realDt);
@@ -2525,6 +2693,7 @@ function frame() {
   updateShards(dt);
   W.updateWorld(dt);
   updateFx(dt, t);
+  updateJuice(dt);
 
   // aura: poziom zależy od formy, ładowanie podbija do maksimum
   const goal = aura.powering ? 1 : CFG.formBase[P.form];
@@ -2593,4 +2762,4 @@ function frame() {
 renderer.setAnimationLoop(frame);
 
 // do testów w konsoli
-window.__sim = { net, onNet, RK, PK, remoteShots, TP, CS, TR, EV, STEPS, startTraining, BS, music, P, K, F, FLY, HAM, SK, get enemy() { return enemy; }, foes, MN, setMinions, GA, inputs, stats, aura, avatar, rig, keys, desk, applyDesktopCamera, projectiles, eShots, heightAt: W.heightAt, ctx, addKi, levelUp, boom, impact: W.impact, W, MODE };
+window.__sim = { net, onNet, RK, PK, remoteShots, TP, CS, TR, EV, STEPS, startTraining, BS, music, P, K, F, FLY, HAM, SK, get enemy() { return enemy; }, foes, DASH, SC, startDash, startStrike, moveRig, projState: state, MN, setMinions, GA, inputs, stats, aura, avatar, rig, keys, desk, applyDesktopCamera, projectiles, eShots, heightAt: W.heightAt, ctx, addKi, levelUp, boom, impact: W.impact, W, MODE };

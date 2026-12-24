@@ -1,6 +1,8 @@
 // Pustynny kanion: teren z siatki wysokości (kratery), ściany (wgniecenia), skały, odłamki.
 import * as THREE from 'three';
 import { scene, state, smooth, makeCanvasTex } from './core.js';
+import { debrisGeo, debrisMat, addRock, initRocks, updateRocks } from './rocks.js';
+export { debrisGeo, debrisMat, blastRocks, pushRocks, auraRocks, rockHit, rocks } from './rocks.js';
 
 const _v1 = new THREE.Vector3();
 
@@ -239,46 +241,19 @@ export function wallDecal(point, normal, R) {
 }
 
 // --- odłamki skał ---------------------------------------------------------------
-export const debrisGeo = new THREE.DodecahedronGeometry(1, 0);
-export const debrisMat = new THREE.MeshLambertMaterial({ color: 0xa0664a, flatShading: true });
-const hotMat = new THREE.MeshLambertMaterial({ color: 0x5a2a18, emissive: 0xff6a20, flatShading: true });
-const debris = [];
 export function spawnDebris(pos, R, normal) {
-  const n = Math.min(60, Math.round(10 + R * 7));
-  const k = Math.sqrt(R);
+  const n = Math.round(Math.min(46, 8 + R * 6) * (0.5 + 0.5 * state.q));
+  const k = Math.sqrt(R), p = new THREE.Vector3(), vel = new THREE.Vector3();
   for (let i = 0; i < n; i++) {
-    const hot = i % 3 === 0;
-    const m = new THREE.Mesh(debrisGeo, hot ? hotMat : debrisMat);
-    const s = (0.06 + Math.random() * 0.22) * Math.min(3.5, 0.6 + R * 0.4);
-    m.scale.set(s, s * (0.6 + Math.random() * 0.6), s);
-    m.position.copy(pos).addScaledVector(normal, 0.3);
-    const vel = new THREE.Vector3((Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2)
+    const s = (0.06 + Math.pow(Math.random(), 1.6) * 0.3) * Math.min(3.5, 0.6 + R * 0.4);
+    vel.set((Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2, (Math.random() - 0.5) * 2)
       .addScaledVector(normal, 1.6).normalize().multiplyScalar((3 + Math.random() * 7) * k * 0.8);
     vel.y += 2 * k;
-    scene.add(m);
-    debris.push({ m, vel, s, life: 8 + Math.random() * 4, resting: false, spin: Math.random() * 8, hot: hot ? 2.5 + Math.random() * 2 : 0 });
+    addRock(p.copy(pos).addScaledVector(normal, 0.3 + s), vel, s, i % 3 === 0 ? 2.5 + Math.random() * 2 : 0);
   }
-  while (debris.length > 260) { const d = debris.shift(); scene.remove(d.m); }
 }
 export function updateWorld(dt) {
-  for (let i = debris.length - 1; i >= 0; i--) {
-    const d = debris[i];
-    d.life -= dt;
-    if (!d.resting) {
-      d.vel.y -= 9.8 * dt;
-      d.m.position.addScaledVector(d.vel, dt);
-      d.m.rotation.x += d.spin * dt; d.m.rotation.z += d.spin * 0.7 * dt;
-      const g = heightAt(d.m.position.x, d.m.position.z) + d.s * 0.4;
-      if (d.m.position.y < g) {
-        d.m.position.y = g;
-        if (Math.abs(d.vel.y) < 2) d.resting = true;
-        d.vel.y = Math.abs(d.vel.y) * 0.25; d.vel.x *= 0.4; d.vel.z *= 0.4;
-      }
-    }
-    if (d.hot > 0) { d.hot -= dt; if (d.hot <= 0) d.m.material = debrisMat; }
-    if (d.life < 1) d.m.position.y -= dt * d.s;
-    if (d.life <= 0) { scene.remove(d.m); debris.splice(i, 1); }
-  }
+  updateRocks(dt);
   for (let i = glows.length - 1; i >= 0; i--) {
     const g = glows[i];
     g.life -= dt;
@@ -286,7 +261,6 @@ export function updateWorld(dt) {
     g.m.material.color.setHex(g.life > 5 ? 0xff9a40 : 0xff6020);
     if (g.life <= 0) { scene.remove(g.m); g.m.material.dispose(); glows.splice(i, 1); }
   }
-  hotMat.emissiveIntensity = 0.8 + Math.sin(performance.now() * 0.01) * 0.2;
 }
 
 // uderzenie w teren: dno → krater, ściana → wgniecenie. Zwraca normalną powierzchni.
@@ -336,14 +310,11 @@ export function wallBite(point, R, normal) {
   const n = Math.min(35, Math.round(6 + R * 1.6));
   const span = Math.max(1, topH - point.y);
   for (let k = 0; k < n; k++) {
-    const m = new THREE.Mesh(debrisGeo, k % 4 === 0 ? hotMat : debrisMat);
     const s = (0.3 + Math.random() * 0.9) * Math.min(3, 0.4 + R * 0.12);
-    m.scale.set(s, s * (0.6 + Math.random() * 0.5), s);
-    m.position.set(point.x + (Math.random() - 0.5) * R, point.y + Math.random() * Math.min(span, R * 3), point.z + (Math.random() - 0.5) * R)
+    const p = new THREE.Vector3(point.x + (Math.random() - 0.5) * R, point.y + Math.random() * Math.min(span, R * 3), point.z + (Math.random() - 0.5) * R)
       .addScaledVector(normal, -R * 0.2);
     const vel = new THREE.Vector3((Math.random() - 0.5) * 3, Math.random() * 2, (Math.random() - 0.5) * 3).addScaledVector(normal, 2 + Math.random() * 5);
-    scene.add(m);
-    debris.push({ m, vel, s, life: 9 + Math.random() * 4, resting: false, spin: Math.random() * 4, hot: k % 4 === 0 ? 3 : 0 });
+    addRock(p, vel, s, k % 4 === 0 ? 3 : 0);
   }
 }
 
@@ -456,4 +427,5 @@ scene.fog = new THREE.FogExp2(FOG_COLOR, FOG_DENSITY);
 
 // --- wspólny interfejs świata (ten sam co w planet.js) ---
 export const MAX_Y = 280;
+initRocks({ heightAt, normalAt, pillarHit });
 export function below(p, off = 0) { return p.y - off < heightAt(p.x, p.z); }

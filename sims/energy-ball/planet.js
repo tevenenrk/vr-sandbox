@@ -378,7 +378,7 @@ function updateTrees(dt) {
 // ---------------------------------------------------------------------------
 export const debrisGeo = new THREE.DodecahedronGeometry(1, 0);
 export const debrisMat = new THREE.MeshLambertMaterial({ color: 0x8a6a4e, flatShading: true });
-const addDebris = (local, vel, s, hot = false, life = 14) => { city.addRock(local, vel, s, hot, life); };
+const addDebris = (local, vel, s, hot = false, life = 14) => city.addRock(local, vel, s, hot, life);
 export function spawnDebris(pos, R, normal) {
   const local = planet.worldToLocal(pos.clone());
   const up = local.clone().normalize();
@@ -393,7 +393,18 @@ export function spawnDebris(pos, R, normal) {
 // głazy podnoszone przez aurę przy ziemi
 const lev = [];
 let auraCraterT = 0, auraR = 0;
-export function auraTick(head, dt, level, active) {
+// głazy rzucone po puszczeniu aury: [ciało, czas]
+const thrownRocks = [];
+export function rockHit(c, R) {
+  planet.worldToLocal(_sp.copy(c));
+  for (let i = thrownRocks.length - 1; i >= 0; i--) {
+    const [b] = thrownRocks[i];
+    if (b.dead || b.rest || (thrownRocks[i][1] -= 1 / 72) < 0) { thrownRocks.splice(i, 1); continue; }
+    if (b.p.distanceTo(_sp) < R + b.s.x) { thrownRocks.splice(i, 1); return { s: b.s.x, v: b.v.clone().applyQuaternion(planet.quaternion) }; }
+  }
+  return null;
+}
+export function auraTick(head, dt, level, active, target = null) {
   lastHead.copy(head);
   if (!alive) return;
   const g = heightAt(head.x, head.z);
@@ -433,8 +444,15 @@ export function auraTick(head, dt, level, active) {
       L.m.position.setLength(r0 + L.s * 0.5 + L.h);
       L.m.rotation.x += dt * L.sp; L.m.rotation.y += dt * L.sp * 1.3;
     } else {
-      // aura zgasła → głazy spadają
-      addDebris(L.m.position.clone(), new THREE.Vector3(), L.s, false, 7);
+      // aura zgasła → głazy lecą w wojownika, na którego patrzysz, albo po prostu spadają
+      const v = new THREE.Vector3();
+      if (target && L.h > 0.5) {
+        planet.worldToLocal(_v1.copy(target)).sub(L.m.position);
+        const d = _v1.length();
+        v.copy(_v1).multiplyScalar(32 / (d || 1)).addScaledVector(_v2.copy(L.m.position).normalize(), d * 0.2);
+      }
+      const b = addDebris(L.m.position.clone(), v, L.s, false, 7);
+      if (b && v.x) thrownRocks.push([b, 3]);
       planet.remove(L.m);
       lev.splice(i, 1);
     }

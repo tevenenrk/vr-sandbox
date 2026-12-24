@@ -211,7 +211,9 @@ export class Avatar {
       const k = P.kick[side];
       if (flying) {
         _c.copy(P.flyDir); _c.y = 0;
-        foot.copy(H).addScaledVector(UP, -0.78).addScaledVector(_c.normalize(), -0.3 * Math.min(1, P.flySpeed / 8));
+        // im szybciej, tym bardziej nogi zostają z tyłu; jedna lekko podkurczona, obie drżą na wietrze
+        const sp = Math.min(1, P.flySpeed / 26), wob = Math.sin((P.t || 0) * (7 + sp * 9) + sgn) * 0.02 * (1 + sp);
+        foot.copy(H).addScaledVector(UP, -0.8 + 0.42 * sp + (side === 'left' ? 0.1 : 0) + wob).addScaledVector(_c.normalize(), -0.2 - 0.5 * sp).addScaledVector(_right, 0.03 * sgn);
       } else {
         foot.copy(H).addScaledVector(UP, -0.85).addScaledVector(fwd, 0.06).addScaledVector(_right, 0.04 * sgn);
       }

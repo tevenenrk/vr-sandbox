@@ -1,6 +1,6 @@
 // Efekty: kule energii, promień, wybuchy, aura.
 import * as THREE from 'three';
-import { scene, camera, glowTex, randomDir, rand, clamp } from './core.js';
+import { state, scene, camera, glowTex, randomDir, rand, clamp } from './core.js';
 
 const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
 const _q = new THREE.Quaternion();
@@ -352,7 +352,7 @@ export class Explosion {
       this.group.add(this.wave);
     }
 
-    this.n = sparks ? Math.round(30 + Math.min(size, 6) * 90) : 0;
+    this.n = sparks ? Math.round((30 + Math.min(size, 6) * 90) * state.q) : 0;
     if (this.n) {
       this.sPos = new Float32Array(this.n * 3);
       this.sVel = new Float32Array(this.n * 3);
@@ -370,7 +370,7 @@ export class Explosion {
     // słup dymu (unosi się i rozlewa jak grzyb)
     this.smoke = [];
     if (smoke) {
-      const n = Math.round(6 + Math.min(size, 7) * 2.6);
+      const n = Math.round((6 + Math.min(size, 7) * 2.2) * state.q);
       for (let i = 0; i < n; i++) {
         const m = new THREE.SpriteMaterial({ map: smokeTex, color: 0x6e5a4a, transparent: true, depthWrite: false, opacity: 0 });
         const s = new THREE.Sprite(m);

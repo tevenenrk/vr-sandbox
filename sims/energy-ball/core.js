@@ -15,7 +15,7 @@ scene.add(rig);
 export const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.02, 4000);
 rig.add(camera);
 
-export const state = { xrMode: null };
+export const state = { xrMode: null, q: 1 };
 export const UP = new THREE.Vector3(0, 1, 0);
 export const clamp = THREE.MathUtils.clamp;
 export const rand = (a, b) => a + Math.random() * (b - a);
